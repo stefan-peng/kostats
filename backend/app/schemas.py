@@ -13,6 +13,13 @@ class CandidateStatus(BaseModel):
     error: str | None
 
 
+class BackgroundImportStatus(BaseModel):
+    selected_path: str | None
+    matches_device: bool
+    revision: int
+    error: str | None
+
+
 class DeviceStatus(BaseModel):
     mount_path: str
     mounted: bool
@@ -21,6 +28,7 @@ class DeviceStatus(BaseModel):
     permission_error: str | None
     candidates: list[CandidateStatus]
     searched_mount_paths: list[str] = []
+    background_import: BackgroundImportStatus | None = None
 
 
 class DeviceRecord(BaseModel):

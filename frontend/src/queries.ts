@@ -34,8 +34,8 @@ type ServerData = { devices: DeviceSummary[]; dashboard: Dashboard; snapshots: S
 export function useServerData(deviceId: string, snapshotId: string, emptyDashboard: Dashboard) {
   const client = useQueryClient();
   const options = dashboardQuery(deviceId, snapshotId);
-  // Device import remains an explicit workflow. Reads start after that workflow
-  // completes, so an older response cannot overwrite a newly imported snapshot.
+  // AppContent coordinates reads with startup checks and backend revisions.
+  // Its refresh generation prevents older reads from replacing newer data.
   const query = useQuery({ ...options, enabled: false, placeholderData: keepPreviousData });
   const status = useQuery({ ...deviceQuery, enabled: false });
   const lastSuccessful = useRef<ServerData | null>(null);

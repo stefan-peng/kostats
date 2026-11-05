@@ -161,7 +161,6 @@ import {
   uploadDatabase,
 } from "./api";
 import type {
-  AutoImportResult,
   BookStats,
   Dashboard,
   DeviceSummary,
@@ -2926,7 +2925,6 @@ function AppContent() {
   const [snapshotSelection, setSnapshotSelection] = useState("latest");
   const { device, devices, dashboard, snapshots, backups, client, setDashboard,
     setDevices, setSnapshots, setBackups, fetchData, fetchDevice } = useServerData(deviceFilter, snapshotSelection, emptyDashboard);
-  const autoImport = useMutation({ mutationFn: autoImportFromKobo });
   const manualImport = useMutation({ mutationFn: importFromKobo });
   const upload = useMutation({ mutationFn: ({ file, assignment }: { file: File; assignment: DeviceAssignment }) => uploadDatabase(file, assignment) });
   const backup = useMutation({ mutationFn: createKoboBackup });
@@ -2958,16 +2956,8 @@ function AppContent() {
   const deviceStatusRefreshInFlight = useRef(false);
   const dashboardRefreshId = useRef(0);
   const hasUsableDashboard = useRef(false);
-  const autoImportFlight = useRef<Promise<AutoImportResult> | null>(null);
-
-  function runAutoImport() {
-    if (autoImportFlight.current) return autoImportFlight.current;
-    const request = autoImport.mutateAsync().finally(() => {
-      if (autoImportFlight.current === request) autoImportFlight.current = null;
-    });
-    autoImportFlight.current = request;
-    return request;
-  }
+  const startupCheck = useRef<Promise<void> | null>(null);
+  const backgroundImportRevision = useRef<number | undefined>(undefined);
 
   function clearActionError(key: ActionErrorKey) {
     setActionErrors((current) => ({ ...current, [key]: undefined }));
@@ -3000,24 +2990,13 @@ function AppContent() {
 
   function publishDeviceStatus(nextDeviceStatus: DeviceStatus) {
     client.setQueryData(["device-status"], nextDeviceStatus);
-  }
-
-  async function checkAutoImport(refreshId: number) {
-    try {
-      const result = await runAutoImport();
-      if (refreshId !== dashboardRefreshId.current) return null;
-      if (!result.device) throw new Error("Auto-import response did not include device status");
-      setAutoImportError(null);
-      return result;
-    } catch (err) {
-      if (refreshId !== dashboardRefreshId.current) return null;
-      setLatestSnapshotMatchesDevice(false);
-      setAutoImportError({
-        message: "Kobo could not be updated. The last successful import is still being shown.",
-        details: err instanceof Error ? err.message : "Could not import from Kobo",
-      });
-      return null;
-    }
+    const sync = nextDeviceStatus.background_import;
+    setLatestSnapshotMatchesDevice(Boolean(nextDeviceStatus.mounted && nextDeviceStatus.database_found
+      && !nextDeviceStatus.permission_error && sync?.matches_device));
+    setAutoImportError(sync?.error ? {
+      message: "Kobo could not be updated. The last successful import is still being shown.",
+      details: sync.error,
+    } : null);
   }
 
   async function refreshDeviceStatus() {
@@ -3028,22 +3007,9 @@ function AppContent() {
       const nextDeviceStatus = await fetchDevice();
       if (refreshId !== dashboardRefreshId.current) return;
       publishDeviceStatus(nextDeviceStatus);
-      const readyToImport =
-        nextDeviceStatus.mounted &&
-        nextDeviceStatus.database_found &&
-        !nextDeviceStatus.permission_error;
-      if (readyToImport) {
-        const autoResult = await checkAutoImport(refreshId);
-        if (!autoResult) return;
-        publishDeviceStatus(autoResult.device);
-        const matchesDevice =
-          autoResult.snapshot !== null && (autoResult.reason === "changed" || autoResult.reason === "unchanged");
-        setLatestSnapshotMatchesDevice(matchesDevice);
-        if (autoResult.imported || autoResult.covers_changed) {
-          await refresh(true, matchesDevice).catch(reportRefreshError);
-        }
-      } else {
-        setLatestSnapshotMatchesDevice(false);
+      const revision = nextDeviceStatus.background_import?.revision;
+      if (revision !== backgroundImportRevision.current) {
+        await refresh().catch(reportRefreshError);
       }
     } catch (err) {
       if (refreshId === dashboardRefreshId.current) throw err;
@@ -3052,43 +3018,20 @@ function AppContent() {
     }
   }
 
-  async function refresh(skipAutoImport = false, knownDeviceMatch = false) {
+  async function refresh() {
     const refreshId = ++dashboardRefreshId.current;
     try {
-      let deviceStatus = await fetchDevice();
-      if (refreshId !== dashboardRefreshId.current) return;
-      let nextAutoImportError: UiError | null = null;
-      let nextLatestSnapshotMatchesDevice = knownDeviceMatch;
-      if (!skipAutoImport && deviceStatus.mounted && deviceStatus.database_found && !deviceStatus.permission_error) {
-        try {
-          const autoResult = await runAutoImport();
-          if (!autoResult.device) throw new Error("Auto-import response did not include device status");
-          deviceStatus = autoResult.device;
-          nextLatestSnapshotMatchesDevice =
-            autoResult.snapshot !== null && (autoResult.reason === "changed" || autoResult.reason === "unchanged");
-        } catch (err) {
-          // Background Kobo sync is a UI boundary: show the import failure while keeping local snapshots visible.
-          nextAutoImportError = {
-            message: "Kobo could not be updated. The last successful import is still being shown.",
-            details: err instanceof Error ? err.message : "Could not import from Kobo",
-          };
-        }
-      }
+      // Sample the revision before reading data so a scan finishing during the
+      // read remains detectable on the next status check.
+      const deviceStatus = await fetchDevice();
       if (refreshId !== dashboardRefreshId.current) return;
       const dashboardSnapshotId = selectedSnapshotId.current ?? "latest";
       await client.cancelQueries({ queryKey: ["dashboard-data"] });
       const next = await fetchData(deviceFilter, dashboardSnapshotId);
-      const { dashboard: dashboardData } = next;
-      const snapshotData = { snapshots: next.snapshots };
       if (refreshId !== dashboardRefreshId.current) return;
-      const lastSuccessfulSnapshot = snapshotData.snapshots[0] ?? dashboardData.snapshot;
-      if (nextAutoImportError && lastSuccessfulSnapshot) {
-        nextAutoImportError.message = `Kobo could not be updated. The last successful import from ${formatDateTime(lastSuccessfulSnapshot.imported_at)} is still being shown.`;
-      }
+      backgroundImportRevision.current = deviceStatus.background_import?.revision;
       publishDeviceStatus(deviceStatus);
-      publishDashboard(dashboardData, dashboardSnapshotId);
-      setAutoImportError(nextAutoImportError);
-      setLatestSnapshotMatchesDevice(nextLatestSnapshotMatchesDevice);
+      publishDashboard(next.dashboard, dashboardSnapshotId);
     } catch (err) {
       if (refreshId === dashboardRefreshId.current) throw err;
     }
@@ -3118,11 +3061,20 @@ function AppContent() {
   }
 
   useEffect(() => {
-    refresh().catch(reportRefreshError);
+    let cancelled = false;
+    // Show local snapshots immediately, even if the connected device is slow.
+    const initialRefresh = refresh().catch(reportRefreshError);
+    // One immediate check per tab; periodic imports belong to the backend.
+    startupCheck.current ??= autoImportFromKobo().then(() => undefined, () => undefined);
+    void startupCheck.current.then(async () => {
+      await initialRefresh;
+      if (!cancelled) return refreshDeviceStatus().catch(reportRefreshError);
+    });
     const id = window.setInterval(() => {
       refreshDeviceStatus().catch(reportRefreshError);
     }, deviceStatusPollMs);
     return () => {
+      cancelled = true;
       ++dashboardRefreshId.current;
       window.clearInterval(id);
     };

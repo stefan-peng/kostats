@@ -76,7 +76,7 @@ exceed these bounds are rejected without recording a snapshot. Invalid event
 timestamps/durations are skipped, and page totals above 1,000,000 are treated as
 unknown pagination.
 
-The app works when the Kobo is not connected. On startup and while open, it checks a mounted Kobo every 15 seconds and imports a new local snapshot when the KOReader database or normalized book metadata has changed; it also refreshes changed EPUB cover art without creating an otherwise identical snapshot. The device status shows whether the connected Kobo matches the latest imported snapshot, and the app continues showing the latest local snapshot if no device is present. macOS uses `/Volumes/KOBOeReader`; Linux checks active mounts under `/media`, `/run/media`, and `/mnt`; Windows scans mounted drive letters such as `E:\` for a Kobo volume or KOReader statistics database.
+The app works when the Kobo is not connected. While the backend is running, it checks a mounted Kobo on startup and every 15 seconds, even with no browser tabs open, and imports a new local snapshot when the KOReader database or normalized book metadata has changed; it also refreshes changed EPUB cover art without creating an otherwise identical snapshot. Failed checks are logged and retried on the next check. A previously unassigned Kobo still needs a manual import to choose its device identity before automatic imports can begin. The device status shows whether the connected Kobo matches the latest imported snapshot, and the app continues showing the latest local snapshot if no device is present. macOS uses `/Volumes/KOBOeReader`; Linux checks active mounts under `/media`, `/run/media`, and `/mnt`; Windows scans mounted drive letters such as `E:\` for a Kobo volume or KOReader statistics database.
 
 Set `KOSTATS_KOBO_VOLUME` to override auto-detection, for example `KOSTATS_KOBO_VOLUME=E:\` on Windows, `KOSTATS_KOBO_VOLUME=/Volumes/KOBOeReader` on macOS, or `KOSTATS_KOBO_VOLUME=/media/$USER/KOBOeReader` on Linux.
 
@@ -95,8 +95,10 @@ types without starting the backend or reading local data.
 Frontend reads use TanStack Query, keyed by device and snapshot. Inactive data
 expires after one minute and is never persisted in browser storage. Localhost
 requests run even when the browser reports offline. Reads and mutations do not
-retry automatically; focus/reconnect events do not trigger imports. Device
-polling retains one explicit auto-import sequence before refreshing changed data.
+retry automatically; focus/reconnect events do not trigger imports. Each tab requests
+one immediate import check on load, sharing any check already in progress. After
+that, tabs poll read-only device status and refresh data when the backend reports
+an imported snapshot or changed cover art. Periodic imports run in the backend.
 
 ## Local data
 

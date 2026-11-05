@@ -554,6 +554,7 @@ describe("App", () => {
         return {
           mount_path: "H:\\",
           mounted: true,
+          background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
           database_found: false,
           selected_path: null,
           permission_error: "Access denied while opening H:\\.adds\\koreader",
@@ -671,7 +672,7 @@ describe("App", () => {
   );
 
   it("requires a name for a new import device and reuses its upload assignment", async () => {
-    const mountedStatus = { mounted: true, database_found: true, permission_error: null, candidates: [] };
+    const mountedStatus = { mounted: true, background_import: { selected_path: null, matches_device: true, revision: 0, error: null }, database_found: true, permission_error: null, candidates: [] };
     let uploadBody: FormData | undefined;
     mockFetch((url, init) => {
       if (url.startsWith("/api/device/status")) return mountedStatus;
@@ -767,7 +768,7 @@ describe("App", () => {
     const delayed = new Promise((resolve) => { resolveOld = resolve; });
     let reads = 0;
     let imported = false;
-    const status = { mounted: true, database_found: true, permission_error: null, candidates: [] };
+    const status = { mounted: true, background_import: { selected_path: null, matches_device: true, revision: 0, error: null }, database_found: true, permission_error: null, candidates: [] };
     mockFetch((url) => {
       if (url.startsWith("/api/device/status")) return status;
       if (url.startsWith("/api/import/kobo/auto")) return { imported: false, reason: "unchanged", snapshot: imported ? autoSnapshot : populatedDashboard.snapshot, device: status };
@@ -830,6 +831,7 @@ describe("App", () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -1280,6 +1282,7 @@ describe("App", () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -1317,10 +1320,54 @@ describe("App", () => {
     expect(screen.getAllByRole("button", { name: /Upload DB/i }).length).toBeGreaterThan(0);
   });
 
-  it("renders Windows Kobo paths and still auto-imports on startup", async () => {
+  it("checks once per tab at startup and keeps subsequent polling read-only", async () => {
+    let statusReads = 0;
+    const importRequests: string[] = [];
+    mockFetch((url) => {
+      if (url.startsWith("/api/import/")) importRequests.push(url);
+      if (url.startsWith("/api/device/status")) {
+        statusReads += 1;
+        return { mounted: false, database_found: false, candidates: [],
+          background_import: { matches_device: false, revision: 0, error: null } };
+      }
+      if (url.startsWith("/api/snapshots")) return { snapshots: [] };
+      return emptyDashboard;
+    });
+    render(<App />);
+    render(<App />);
+    await waitFor(() => expect(statusReads).toBe(4));
+    await act(async () => { vi.advanceTimersByTime(15000); });
+    await waitFor(() => expect(statusReads).toBe(6));
+    expect(importRequests).toEqual(["/api/import/kobo/auto", "/api/import/kobo/auto"]);
+  });
+
+  it("shows saved data while the startup check is slow, then displays its result", async () => {
+    let completeCheck!: (value: unknown) => void;
+    const pendingCheck = new Promise((resolve) => { completeCheck = resolve; });
+    let imported = false;
+    mockFetch((url) => {
+      if (url.startsWith("/api/import/kobo/auto")) return pendingCheck;
+      if (url.startsWith("/api/device/status")) return {
+        mounted: true, database_found: true, permission_error: null, candidates: [],
+        background_import: { matches_device: imported, revision: imported ? 1 : 0, error: null },
+      };
+      if (url.startsWith("/api/snapshots")) return { snapshots: [imported ? autoSnapshot : populatedDashboard.snapshot] };
+      return imported ? autoDashboard : populatedDashboard;
+    });
+    render(<App />);
+    expect((await screen.findAllByText("Piranesi")).length).toBeGreaterThan(0);
+    const banner = within(screen.getByLabelText("Device import status"));
+    expect(banner.getByText(/May 31, 2026/)).toBeInTheDocument();
+    imported = true;
+    await act(async () => { completeCheck({ imported: true }); });
+    expect(await banner.findByText(/Jun 1, 2026/)).toBeInTheDocument();
+  });
+
+  it("renders Windows Kobo paths with one immediate import check", async () => {
     const mountedStatus = {
       mount_path: "E:\\",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "E:\\.adds\\koreader\\settings\\statistics.sqlite3",
       permission_error: null,
@@ -1350,13 +1397,14 @@ describe("App", () => {
     expect(await deviceBanner.findByText("Device matches latest snapshot")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("link", { name: /Snapshots/i }));
     expect(screen.getAllByText(/E:\\.adds\\koreader\\settings\\statistics.sqlite3/).length).toBeGreaterThan(0);
-    expect(autoImportUrls).toContain("/api/import/kobo/auto");
+    expect(autoImportUrls).toEqual(["/api/import/kobo/auto"]);
   });
 
-  it("shows an automatic Kobo import during startup sync", async () => {
+  it("checks once on startup then reads backend import status", async () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -1386,17 +1434,17 @@ describe("App", () => {
     const deviceBanner = within(screen.getByLabelText("Device import status"));
     expect(await deviceBanner.findByText("Device matches latest snapshot")).toBeInTheDocument();
     expect(deviceBanner.getByText(/Jun 1, 2026/)).toBeInTheDocument();
-    expect(autoImportUrls).toContain("/api/import/kobo/auto");
+    expect(autoImportUrls).toEqual(["/api/import/kobo/auto"]);
     expect(dashboardUrls).toHaveLength(1);
 
     await act(async () => {
       vi.advanceTimersByTime(15000);
     });
-    await waitFor(() => expect(autoImportUrls).toHaveLength(2));
-    expect(dashboardUrls).toHaveLength(2);
+    expect(autoImportUrls).toEqual(["/api/import/kobo/auto"]);
+    expect(dashboardUrls).toHaveLength(1);
   });
 
-  it("auto-imports once when a Kobo becomes ready after startup", async () => {
+  it("refreshes when the backend imports a newly connected Kobo", async () => {
     const disconnectedStatus = {
       mount_path: null,
       mounted: false,
@@ -1408,6 +1456,7 @@ describe("App", () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -1439,19 +1488,20 @@ describe("App", () => {
       vi.advanceTimersByTime(15000);
     });
 
-    await waitFor(() => expect(autoImportUrls).toEqual(["/api/import/kobo/auto"]));
+    expect(autoImportUrls).toEqual(["/api/import/kobo/auto"]);
     expect(await screen.findByText("Recent books")).toBeInTheDocument();
 
     await act(async () => {
       vi.advanceTimersByTime(15000);
     });
-    await waitFor(() => expect(autoImportUrls).toHaveLength(2));
+    expect(autoImportUrls).toEqual(["/api/import/kobo/auto"]);
   });
 
   it("continues showing local snapshot data when startup auto-import fails", async () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: false, revision: 0, error: "Unsupported KOReader statistics schema: missing book table" },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -1473,7 +1523,6 @@ describe("App", () => {
     const warning = await screen.findByRole("alert");
     expect(warning).toHaveTextContent("Kobo update failed");
     expect(warning).toHaveTextContent(/Kobo could not be updated/);
-    expect(warning).toHaveTextContent(/last successful import from/);
     expect(warning).toHaveTextContent(/is still being shown/);
     expect(within(warning).getByText(/Unsupported KOReader statistics schema/)).toBeInTheDocument();
     expect(within(warning).getByRole("button", { name: "Retry Kobo import" })).toBeInTheDocument();
@@ -1485,13 +1534,14 @@ describe("App", () => {
     await act(async () => {
       vi.advanceTimersByTime(15000);
     });
-    await waitFor(() => expect(autoImportUrls).toHaveLength(2));
+    expect(autoImportUrls).toEqual(["/api/import/kobo/auto"]);
   });
 
   it("clears a polling import failure after an unchanged retry without reloading data", async () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -1500,7 +1550,10 @@ describe("App", () => {
     let failImport = false;
     let dashboardRequests = 0;
     mockFetch((url) => {
-      if (url.startsWith("/api/device/status")) return mountedStatus;
+      if (url.startsWith("/api/device/status")) return {
+        ...mountedStatus,
+        background_import: { selected_path: null, matches_device: !failImport, revision: 0, error: failImport ? "Device read failed" : null },
+      };
       if (url.startsWith("/api/import/kobo/auto")) {
         if (failImport) return new Error("Device read failed");
         return { imported: false, reason: "unchanged", snapshot: autoSnapshot, device: mountedStatus };
@@ -1922,26 +1975,17 @@ describe("App", () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
       candidates: [],
     };
-    let autoImportRequests = 0;
+    let revision = 0;
     let dashboardRequests = 0;
     mockFetch((url) => {
       if (url.startsWith("/api/device/status")) {
-        return mountedStatus;
-      }
-      if (url.startsWith("/api/import/kobo/auto")) {
-        autoImportRequests += 1;
-        return {
-          imported: false,
-          covers_changed: autoImportRequests > 1,
-          reason: "unchanged",
-          snapshot: populatedDashboard.snapshot,
-          device: mountedStatus,
-        };
+        return { ...mountedStatus, background_import: { ...mountedStatus.background_import, revision } };
       }
       if (url.startsWith("/api/snapshots")) return { snapshots: [populatedDashboard.snapshot] };
       if (url.startsWith("/api/dashboard")) {
@@ -1968,6 +2012,7 @@ describe("App", () => {
     expect(tableRegion.closest('[data-slot="card"]')?.scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
     expect(tableRegion.scrollTop).toBe(0);
 
+    revision += 1;
     await act(async () => {
       vi.advanceTimersByTime(15000);
     });
@@ -1975,6 +2020,7 @@ describe("App", () => {
     expect(screen.getByText("Book 021")).toBeInTheDocument();
     expect(screen.getByText("Page 2 of 2")).toBeInTheDocument();
 
+    revision += 1;
     await act(async () => {
       vi.advanceTimersByTime(15000);
     });
@@ -2114,10 +2160,11 @@ describe("App", () => {
     expect(screen.getByLabelText("Device filter")).toHaveTextContent("Travel Kobo");
   });
 
-  it("preserves a selected snapshot when refresh auto-imports a newer database", async () => {
+  it("preserves a selected snapshot after the backend imports a newer database", async () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -2328,6 +2375,7 @@ describe("App", () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -2421,6 +2469,7 @@ describe("App", () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,
@@ -2464,6 +2513,7 @@ describe("App", () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
       mounted: true,
+      background_import: { selected_path: null, matches_device: true, revision: 0, error: null },
       database_found: true,
       selected_path: "/Volumes/KOBOeReader/.adds/koreader/settings/statistics.sqlite3",
       permission_error: null,

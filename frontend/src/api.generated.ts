@@ -258,6 +258,17 @@ export interface components {
             reason: "changed" | "unchanged" | "not_mounted" | "database_missing" | "access_blocked" | "device_unassigned";
             snapshot: components["schemas"]["Snapshot"] | null;
         };
+        /** BackgroundImportStatus */
+        BackgroundImportStatus: {
+            /** Error */
+            error: string | null;
+            /** Matches Device */
+            matches_device: boolean;
+            /** Revision */
+            revision: number;
+            /** Selected Path */
+            selected_path: string | null;
+        };
         /** BackupResponse */
         BackupResponse: {
             backup: components["schemas"]["RecoveryBackup"];
@@ -465,6 +476,7 @@ export interface components {
         };
         /** DeviceStatus */
         DeviceStatus: {
+            background_import?: components["schemas"]["BackgroundImportStatus"] | null;
             /** Candidates */
             candidates: components["schemas"]["CandidateStatus"][];
             /** Database Found */

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import tempfile
+import threading
+from contextlib import asynccontextmanager
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -24,7 +28,61 @@ from . import schemas
 from .request_security import LocalRequestSecurity, MAX_UPLOAD_BYTES
 
 
-app = FastAPI(title="kostats", version="0.1.0")
+logger = logging.getLogger(__name__)
+AUTO_IMPORT_INTERVAL_SECONDS = 15
+BACKGROUND_IMPORT_STATE_LOCK = threading.Lock()
+
+
+def check_kobo() -> dict:
+    try:
+        result = auto_import_from_kobo(store())
+    except Exception as exc:
+        with BACKGROUND_IMPORT_STATE_LOCK:
+            previous = getattr(app.state, "background_import", {"revision": 0, "selected_path": None})
+            app.state.background_import = {**previous, "matches_device": False, "error": str(exc)}
+        raise
+    with BACKGROUND_IMPORT_STATE_LOCK:
+        previous = getattr(app.state, "background_import", {"revision": 0})
+        snapshot_id = result["snapshot"]["id"] if result["snapshot"] else None
+        app.state.background_import = {
+            "snapshot_id": snapshot_id,
+            "selected_path": result["device"]["selected_path"],
+            "matches_device": result["snapshot"] is not None and result["reason"] in {"changed", "unchanged"},
+            "revision": previous["revision"] + int(
+                result.get("covers_changed", False) or snapshot_id != previous.get("snapshot_id")
+            ),
+            "error": None,
+        }
+    return result
+
+
+async def poll_kobo(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            # Device scans and snapshot copies must not block API requests.
+            await asyncio.to_thread(check_kobo)
+        except Exception:
+            logger.exception("Background Kobo import failed; retrying on the next check")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=AUTO_IMPORT_INTERVAL_SECONDS)
+        except TimeoutError:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.background_import = {"selected_path": None, "matches_device": False, "revision": 0, "error": None}
+    stop = asyncio.Event()
+    task = asyncio.create_task(poll_kobo(stop), name="kobo-auto-import")
+    try:
+        yield
+    finally:
+        # Wake idle polling immediately, but let an active snapshot finish safely.
+        stop.set()
+        await task
+
+
+app = FastAPI(title="kostats", version="0.1.0", lifespan=lifespan)
 app.add_middleware(RequestDiagnostics)
 frontend_origins = ["http://127.0.0.1:5173", "http://localhost:5173"]
 if configured_origin := os.environ.get("KOSTATS_FRONTEND_ORIGIN"):
@@ -293,7 +351,14 @@ def latest_effective_snapshots(snapshot_rows: list[dict], backup_rows: list[dict
 
 @app.get("/api/device/status", response_model=schemas.DeviceStatus, response_model_exclude_unset=True)
 def get_device_status() -> dict:
-    return device_status()
+    status = device_status()
+    background = getattr(app.state, "background_import", None)
+    if background is not None:
+        status["background_import"] = {
+            **background,
+            "matches_device": background["matches_device"] and status.get("selected_path") == background["selected_path"],
+        }
+    return status
 
 
 @app.get("/api/devices", response_model=schemas.DevicesResponse, response_model_exclude_unset=True)
@@ -351,7 +416,7 @@ def post_import_kobo(request: DeviceAssignmentRequest | None = None) -> dict:
 @app.post("/api/import/kobo/auto", response_model=schemas.AutoImportResult, response_model_exclude_unset=True)
 def post_auto_import_kobo() -> dict:
     try:
-        return auto_import_from_kobo(store())
+        return check_kobo()
     except ImportError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except UnsupportedSchemaError as exc:
