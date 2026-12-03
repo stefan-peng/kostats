@@ -20,7 +20,7 @@ from .persistence import atomic_json, index_lock, serialized
 
 class SnapshotStore:
     def __init__(self, root: Path | None = None) -> None:
-        self.root = root or data_dir()
+        self.root = (root or data_dir()).absolute()
         self.snapshots_dir = self.root / "snapshots"
         self.manifest_path = self.root / "manifest.json"
 
@@ -74,10 +74,27 @@ class SnapshotStore:
             device = {**fallback, "id": device_id}
         return {
             **item,
+            "path": self.resolve_snapshot_path(item["path"], f'{item["id"]}-statistics.sqlite3'),
+            "sidecar_path": self.resolve_snapshot_path(
+                item.get("sidecar_path"), f'{item["id"]}-sidecars.json'
+            ),
             "device_id": device_id,
             "device_label": (device.get("label") if registry_device else assigned_label) or device.get("label"),
             "device_model": (device.get("model") if registry_device else assigned_model) or device.get("model"),
         }
+
+    def resolve_snapshot_path(self, stored: str | None, filename: str) -> str | None:
+        if stored is None:
+            return None
+        # Match only the managed filename for this record. Older manifests
+        # used native absolute paths or repository-relative data/snapshots paths.
+        if "/" in filename or "\\" in filename:
+            return stored
+        portable = f"snapshots/{filename}"
+        normalized = stored.replace("\\", "/")
+        if normalized == portable or normalized.endswith(f"/{portable}"):
+            return str(self.snapshots_dir / filename)
+        return stored
 
     def latest(self) -> SnapshotMeta | None:
         snapshots = self.list_snapshots()
@@ -256,7 +273,11 @@ class SnapshotStore:
 
         with index_lock(self.manifest_path):
             manifest = self.load_manifest()
-            manifest["snapshots"].append(meta.__dict__)
+            manifest["snapshots"].append({
+                **meta.__dict__,
+                "path": destination.relative_to(self.root).as_posix(),
+                "sidecar_path": sidecar_destination.relative_to(self.root).as_posix() if sidecar_destination else None,
+            })
             self.save_manifest(manifest)
         return meta
 

@@ -111,6 +111,39 @@ def test_snapshot_store_persists_local_copy_for_subsequent_launches(tmp_path: Pa
     assert relaunched_store.resolve(meta.id) == meta
 
 
+@pytest.mark.parametrize("legacy_root", [None, "/old/linux/data/", "C:\\old\\data\\", "data/"])
+def test_snapshot_store_loads_moved_database_and_sidecars(tmp_path, monkeypatch, legacy_root):
+    source = tmp_path / "source.sqlite3"
+    create_db(source)
+    store = SnapshotStore(tmp_path / "original")
+    meta = store.import_file(
+        source, source_kind="upload", source_path=str(source), sidecar_payload=b"{}"
+    )
+    imported_database = Path(meta.path).read_bytes()
+    manifest = store.load_manifest()
+    row = manifest["snapshots"][0]
+    for key in ("path", "sidecar_path"):
+        assert row[key] == f"snapshots/{Path(getattr(meta, key)).name}"
+        if legacy_root:
+            separator = legacy_root[-1]
+            row[key] = legacy_root + row[key].replace("/", separator)
+    store.save_manifest(manifest)
+
+    moved_root = tmp_path / "moved"
+    store.root.rename(moved_root)
+    monkeypatch.chdir(tmp_path.parent)
+    moved = SnapshotStore(moved_root)
+    loaded = moved.resolve(meta.id)
+
+    assert loaded is not None
+    assert loaded.source_path == str(source)
+    assert moved.latest() == loaded
+    assert Path(loaded.path) == moved_root / "snapshots" / Path(meta.path).name
+    assert Path(loaded.path).read_bytes() == imported_database
+    assert Path(loaded.sidecar_path) == moved_root / "snapshots" / Path(meta.sidecar_path).name
+    assert Path(loaded.sidecar_path).read_bytes() == b"{}"
+
+
 def test_snapshot_store_imports_wal_backed_database(tmp_path: Path) -> None:
     source = tmp_path / "source.sqlite3"
     conn = sqlite3.connect(source)
