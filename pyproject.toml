@@ -12,6 +12,7 @@ dependencies = [
     "pydantic>=2.14.1",
     "python-multipart>=0.0.32",
     "rich>=14.0.0",
+    "tzdata; sys_platform == 'win32'",
     "uvicorn[standard]>=0.34.0",
 ]
 

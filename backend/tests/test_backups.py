@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import sqlite3
 import stat
 import zipfile
@@ -216,7 +217,8 @@ def test_backup_includes_recovery_data_and_excludes_books_and_caches(tmp_path: P
     assert not any(name.endswith("-wal") for name in names)
     assert manifest["credentials_included"] is True
     assert backup["credentials_included"] is True
-    assert stat.S_IMODE(Path(backup["archive_path"]).stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(Path(backup["archive_path"]).stat().st_mode) == 0o600
     assert store.list_backups() == [backup]
 
 

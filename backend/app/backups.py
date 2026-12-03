@@ -857,7 +857,7 @@ def restored_sidecar_destination(
     if mode == "hash":
         checksum = match["partial_md5_checksum"]
         return koreader_root / "hashdocsettings" / checksum[:2] / f"{checksum}.sdr"
-    without_suffix = str(Path(doc_path).with_suffix("")).lstrip("/")
+    without_suffix = PurePosixPath(doc_path).with_suffix("").as_posix().lstrip("/")
     if mode == "dir":
         return koreader_root / "docsettings" / f"{without_suffix}.sdr"
     return book_path.with_suffix("").with_name(book_path.with_suffix("").name + ".sdr")

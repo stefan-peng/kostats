@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from pathlib import Path
 
@@ -9,8 +10,12 @@ from backend.app.storage import SnapshotStore
 from backend.tests.test_storage_device import create_db
 
 
-def test_readonly_uri_preserves_question_marks_and_hashes(tmp_path: Path):
-    path = tmp_path / 'statistics?#.sqlite3'
+@pytest.mark.parametrize("filename", [
+    "statistics #%.sqlite3",
+    pytest.param("statistics?.sqlite3", marks=pytest.mark.skipif(os.name == "nt", reason="Windows forbids '?' in filenames")),
+])
+def test_readonly_uri_preserves_escaped_filename(tmp_path: Path, filename):
+    path = tmp_path / filename
     create_db(path)
     assert stats.read_user_version(path) == 24
     with stats.open_readonly(path) as conn:
