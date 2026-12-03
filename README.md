@@ -61,13 +61,25 @@ For a serving-only deployment, copy `frontend/dist/` from the build machine and 
 not needed on the serving machine. Set `KOSTATS_FRONTEND_DIR` to serve assets from a
 different directory. Frontend builds must include npm dev dependencies.
 
-Keep the server on loopback. Requests must use `localhost`, `127.0.0.1`, or
-`[::1]`; browser writes require the server's own origin or an allowed frontend
+Keep the server on loopback. By default, requests must use `localhost`,
+`127.0.0.1`, or `[::1]`. Browser writes require the server's own origin or an allowed frontend
 origin. Development allows ports at `http://localhost:5173` and
 `http://127.0.0.1:5173`; set `KOSTATS_FRONTEND_ORIGIN` when using another frontend
 port. Database uploads are limited to 512 MiB, with 1 MiB of multipart overhead;
 other request bodies are limited to 64 KiB. Limits apply while receiving data,
 including requests without a Content-Length header.
+
+For Tailscale Services, set `KOSTATS_SERVE_ORIGIN` to the service's exact HTTPS
+origin in the environment that launches `uv run prod`, for example
+`https://kostats.example.ts.net`. Restart KoStats after setting it. Configure
+the Tailscale Service to proxy HTTPS to the loopback listener:
+
+```bash
+tailscale serve --service=svc:kostats --https=443 http://127.0.0.1:8000
+```
+
+Browser writes through the service use the configured HTTPS origin. Control
+access to the service through your tailnet policy.
 
 Statistics databases are opened read-only with untrusted-schema mode. Each read
 connection has a 10-second / 100-million SQLite instruction budget; dashboard

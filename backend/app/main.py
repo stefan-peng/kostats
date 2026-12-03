@@ -94,7 +94,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(LocalRequestSecurity, frontend_origins=frontend_origins)
+app.add_middleware(
+    LocalRequestSecurity,
+    frontend_origins=frontend_origins,
+    serve_origin=os.environ.get("KOSTATS_SERVE_ORIGIN"),
+)
 
 
 def store() -> SnapshotStore:

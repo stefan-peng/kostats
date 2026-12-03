@@ -15,7 +15,11 @@ from backend.app.request_security import LocalRequestSecurity
 def guarded_app():
     app = FastAPI()
     app.state.calls = 0
-    app.add_middleware(LocalRequestSecurity, frontend_origins=['http://localhost:5173'])
+    app.add_middleware(
+        LocalRequestSecurity,
+        frontend_origins=['http://localhost:5173'],
+        serve_origin='https://kostats.example.ts.net',
+    )
 
     @app.post('/api/write')
     async def write(request: Request):
@@ -68,6 +72,20 @@ def test_invalid_and_excessive_declared_lengths_rejected(guarded_app, length):
     response = TestClient(guarded_app, base_url='http://localhost').post('/api/write', headers={'content-length': length}, content=b'')
     assert response.status_code == (413 if length.isdigit() else 400)
     assert guarded_app.state.calls == 0
+
+
+@pytest.mark.parametrize('host,origin,status', [
+    ('kostats.example.ts.net', 'https://kostats.example.ts.net', 200),
+    ('kostats.example.ts.net', 'http://kostats.example.ts.net', 403),
+    ('kostats.example.ts.net', 'http://localhost:5173', 403),
+    ('kostats.example.ts.net.attacker.com', 'https://kostats.example.ts.net', 400),
+    ('localhost:8000', 'https://kostats.example.ts.net', 403),
+])
+def test_serve_origin_is_bound_to_the_configured_host(guarded_app, host, origin, status):
+    client = TestClient(guarded_app, base_url='http://localhost:8000')
+    response = client.post('/api/write', headers={'host': host, 'origin': origin})
+    assert response.status_code == status
+    assert guarded_app.state.calls == int(status == 200)
 
 
 def test_chunked_or_understated_body_cannot_exceed_limit(monkeypatch, guarded_app):

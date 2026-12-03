@@ -10,12 +10,20 @@ MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 MAX_FORM_OVERHEAD_BYTES = 1024 * 1024
 MAX_API_BODY_BYTES = 64 * 1024
 LOCAL_AUTHORITY = re.compile(r'(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?', re.IGNORECASE)
+SERVE_ORIGIN = re.compile(r'https://([a-z0-9-]+(?:\.[a-z0-9-]+)+)')
 
 
 class LocalRequestSecurity:
-    def __init__(self, app, frontend_origins: list[str]):
+    def __init__(self, app, frontend_origins: list[str], serve_origin: str | None = None):
         self.app = app
         self.frontend_origins = frozenset(frontend_origins)
+        self.serve_origin = serve_origin
+        self.serve_authority = None
+        if serve_origin:
+            origin_match = SERVE_ORIGIN.fullmatch(serve_origin)
+            if origin_match is None:
+                raise ValueError('KOSTATS_SERVE_ORIGIN must be an HTTPS origin with a DNS hostname.')
+            self.serve_authority = origin_match[1]
 
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http':
@@ -28,14 +36,16 @@ class LocalRequestSecurity:
             await JSONResponse({'detail': detail}, status_code=status)(scope, receive, send)
 
         hosts = headers.get(b'host', [])
-        if len(hosts) != 1 or not LOCAL_AUTHORITY.fullmatch(hosts[0].decode('latin-1')):
-            return await reject(400, 'Use a localhost or loopback address.')
+        host = hosts[0].decode('latin-1') if len(hosts) == 1 else ''
+        served = host.lower() == self.serve_authority
+        if not served and not LOCAL_AUTHORITY.fullmatch(host):
+            return await reject(400, 'Use a loopback address or the configured service hostname.')
 
         if scope['method'] not in {'GET', 'HEAD', 'OPTIONS'}:
             origins = headers.get(b'origin', [])
-            same_origin = f"{scope['scheme']}://{hosts[0].decode('latin-1')}"
+            allowed_origins = {self.serve_origin} if served else self.frontend_origins | {f"{scope['scheme']}://{host}"}
             if origins:
-                if len(origins) != 1 or origins[0].decode('latin-1') not in self.frontend_origins | {same_origin}:
+                if len(origins) != 1 or origins[0].decode('latin-1') not in allowed_origins:
                     return await reject(403, 'Browser origin is not allowed.')
             elif b'cross-site' in headers.get(b'sec-fetch-site', []):
                 return await reject(403, 'Cross-site requests are not allowed.')
