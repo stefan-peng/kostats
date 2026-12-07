@@ -28,6 +28,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["backend*"]
 
+[tool.uv]
+link-mode = "copy"
+
 [dependency-groups]
 dev = [
     "httpx>=0.28.0",
