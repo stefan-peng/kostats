@@ -388,6 +388,7 @@ function mockFetch(handler: (url: string, init?: RequestInit) => unknown) {
       });
     }
     const result = handler(url, init);
+    if (result instanceof Response) return Promise.resolve(result);
     if (
       url.startsWith("/api/backups?")
       && (result === undefined || !(typeof result === "object" && result !== null && "backups" in result))
@@ -1535,6 +1536,45 @@ describe("App", () => {
       vi.advanceTimersByTime(15000);
     });
     expect(autoImportUrls).toEqual(["/api/import/kobo/auto"]);
+  });
+
+  it.each([
+    ["/api/device/status", "Kobo status unavailable", 0],
+    ["/api/dashboard", "Showing existing data", 1],
+  ])("clears a 502 from %s when polling recovers", async (endpoint, title, expectedRecoveryReads) => {
+    const status = {
+      mounted: false, database_found: false, candidates: [],
+      background_import: { revision: 0, matches_device: false, error: null },
+    };
+    let failRequest = false;
+    let dashboardRequests = 0;
+    mockFetch((url) => {
+      if (url.startsWith("/api/dashboard")) dashboardRequests += 1;
+      if (failRequest && url.startsWith(endpoint)) return new Response("Bad Gateway", { status: 502 });
+      if (url.startsWith("/api/device/status")) return status;
+      if (url.startsWith("/api/snapshots")) return { snapshots: [populatedDashboard.snapshot] };
+      return populatedDashboard;
+    });
+
+    render(<App />);
+    await screen.findByText("Recent books");
+    if (endpoint === "/api/dashboard") {
+      // Changing filters starts a dashboard refresh even at the same import revision.
+      failRequest = true;
+      await selectRadixOption("Device filter", "Travel Kobo");
+    } else {
+      failRequest = true;
+      await act(async () => { vi.advanceTimersByTime(15000); });
+    }
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    expect(screen.getByText("Request failed: 502")).toBeInTheDocument();
+
+    const readsBeforeRecovery = dashboardRequests;
+    failRequest = false;
+    await act(async () => { vi.advanceTimersByTime(15000); });
+    await waitFor(() => expect(screen.queryByText(title)).not.toBeInTheDocument());
+    expect(screen.queryByText("Request failed: 502")).not.toBeInTheDocument();
+    expect(dashboardRequests - readsBeforeRecovery).toBe(expectedRecoveryReads);
   });
 
   it("clears a polling import failure after an unchanged retry without reloading data", async () => {

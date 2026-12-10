@@ -2399,9 +2399,10 @@ function BackupsView({
         <CardAction>
           <Button
             disabled={busy || !device?.mounted}
-            onClick={() => onCreate().catch((err: Error) => {
-              setLocalError(err.message);
-            })}
+            onClick={() => {
+              setLocalError(null);
+              void onCreate().catch((err: Error) => setLocalError(err.message));
+            }}
           >
             {backingUp ? <Loader2 className="animate-spin" data-icon="inline-start" /> : <ArchiveRestore data-icon="inline-start" />}
             {backingUp ? "Working..." : "Back up now"}
@@ -2939,6 +2940,7 @@ function AppContent() {
   const [readingDateFilter, setReadingDateFilter] = useState<string | null>(null);
   const [criticalError, setCriticalError] = useState<UiError | null>(null);
   const [refreshError, setRefreshError] = useState<UiError | null>(null);
+  const [deviceStatusError, setDeviceStatusError] = useState<UiError | null>(null);
   const [autoImportError, setAutoImportError] = useState<UiError | null>(null);
   const [actionErrors, setActionErrors] = useState<Partial<Record<ActionErrorKey, UiError>>>({});
   const [latestSnapshotMatchesDevice, setLatestSnapshotMatchesDevice] = useState(false);
@@ -2955,6 +2957,7 @@ function AppContent() {
   const selectedSnapshotId = useRef<string | null>(null);
   const deviceStatusRefreshInFlight = useRef(false);
   const dashboardRefreshId = useRef(0);
+  const dashboardRefreshFailed = useRef(false);
   const hasUsableDashboard = useRef(false);
   const startupCheck = useRef<Promise<void> | null>(null);
   const backgroundImportRevision = useRef<number | undefined>(undefined);
@@ -2990,6 +2993,7 @@ function AppContent() {
 
   function publishDeviceStatus(nextDeviceStatus: DeviceStatus) {
     client.setQueryData(["device-status"], nextDeviceStatus);
+    setDeviceStatusError(null);
     const sync = nextDeviceStatus.background_import;
     setLatestSnapshotMatchesDevice(Boolean(nextDeviceStatus.mounted && nextDeviceStatus.database_found
       && !nextDeviceStatus.permission_error && sync?.matches_device));
@@ -3008,11 +3012,16 @@ function AppContent() {
       if (refreshId !== dashboardRefreshId.current) return;
       publishDeviceStatus(nextDeviceStatus);
       const revision = nextDeviceStatus.background_import?.revision;
-      if (revision !== backgroundImportRevision.current) {
+      if (dashboardRefreshFailed.current || revision !== backgroundImportRevision.current) {
         await refresh().catch(reportRefreshError);
       }
     } catch (err) {
-      if (refreshId === dashboardRefreshId.current) throw err;
+      if (refreshId === dashboardRefreshId.current && !isCancelledError(err)) {
+        setDeviceStatusError({
+          message: "The current Kobo status could not be checked.",
+          details: err instanceof Error ? err.message : undefined,
+        });
+      }
     } finally {
       deviceStatusRefreshInFlight.current = false;
     }
@@ -3025,15 +3034,19 @@ function AppContent() {
       // read remains detectable on the next status check.
       const deviceStatus = await fetchDevice();
       if (refreshId !== dashboardRefreshId.current) return;
+      publishDeviceStatus(deviceStatus);
       const dashboardSnapshotId = selectedSnapshotId.current ?? "latest";
       await client.cancelQueries({ queryKey: ["dashboard-data"] });
       const next = await fetchData(deviceFilter, dashboardSnapshotId);
       if (refreshId !== dashboardRefreshId.current) return;
       backgroundImportRevision.current = deviceStatus.background_import?.revision;
-      publishDeviceStatus(deviceStatus);
+      dashboardRefreshFailed.current = false;
       publishDashboard(next.dashboard, dashboardSnapshotId);
     } catch (err) {
-      if (refreshId === dashboardRefreshId.current) throw err;
+      if (refreshId === dashboardRefreshId.current && !isCancelledError(err)) {
+        dashboardRefreshFailed.current = true;
+        throw err;
+      }
     }
   }
 
@@ -3068,10 +3081,10 @@ function AppContent() {
     startupCheck.current ??= autoImportFromKobo().then(() => undefined, () => undefined);
     void startupCheck.current.then(async () => {
       await initialRefresh;
-      if (!cancelled) return refreshDeviceStatus().catch(reportRefreshError);
+      if (!cancelled) return refreshDeviceStatus();
     });
     const id = window.setInterval(() => {
-      refreshDeviceStatus().catch(reportRefreshError);
+      refreshDeviceStatus();
     }, deviceStatusPollMs);
     return () => {
       cancelled = true;
@@ -3108,7 +3121,7 @@ function AppContent() {
       publishDashboard(result.dashboard, "latest");
       setReadingDateFilter(null);
       selectView("dashboard");
-      await refresh();
+      await refresh().catch(reportRefreshError);
       toast.success("Imported from Kobo");
     } catch (err) {
       reportActionError("import", err, "Kobo could not be imported. You can retry or upload the database instead.");
@@ -3151,7 +3164,7 @@ function AppContent() {
       publishDashboard(result.dashboard, "latest");
       setReadingDateFilter(null);
       selectView("dashboard");
-      await refresh();
+      await refresh().catch(reportRefreshError);
       setUploadDialogOpen(false);
       toast.success("Database uploaded");
     } catch (err) {
@@ -3381,6 +3394,11 @@ function AppContent() {
                 <Button size="sm" variant="outline" onClick={() => refresh().catch(reportRefreshError)}>Retry refresh</Button>
               </WarningAlert>
             ) : null}
+            {deviceStatusError && !criticalError ? (
+              <WarningAlert title="Kobo status unavailable" {...deviceStatusError}>
+                <Button size="sm" variant="outline" onClick={refreshDeviceStatus}>Check status again</Button>
+              </WarningAlert>
+            ) : null}
             {autoImportError ? (
               <WarningAlert title="Kobo update failed" {...autoImportError}>
                 <Button size="sm" variant="outline" onClick={handleImport}>Retry Kobo import</Button>
@@ -3404,7 +3422,7 @@ function AppContent() {
                 message="kostats cannot read the Kobo database. Grant access to the Kobo volume or upload the database manually."
                 details={device.permission_error}
               >
-                <Button size="sm" variant="outline" onClick={() => refreshDeviceStatus().catch(reportRefreshError)}>Check access again</Button>
+                <Button size="sm" variant="outline" onClick={refreshDeviceStatus}>Check access again</Button>
                 <Button size="sm" variant="outline" onClick={handleUploadRequest}>Upload DB</Button>
               </WarningAlert>
             ) : null}
