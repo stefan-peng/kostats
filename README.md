@@ -23,6 +23,11 @@ The theme defaults to **Auto**, following the browser's reported light/dark pref
 
 ## Development
 
+Git checks out text files with LF line endings on Linux, macOS, and Windows.
+If you share a checkout on an NTFS drive between Linux and Windows and Git
+reports spurious executable-bit changes, run `git config --local core.fileMode false`
+from that checkout.
+
 ```bash
 uv sync
 npm install --prefix frontend
