@@ -112,6 +112,7 @@ class RestoreMatch(BaseModel):
 
 
 class RestorePreview(BaseModel):
+    target_token: str
     backup: RecoveryBackup
     device: DeviceStatus
     current_koreader_version: str | None

@@ -17,6 +17,8 @@ affected book.
 
 Recovery backups use format v2 by default. They preserve KOReader settings, statistics, vocabulary, dictionaries, sidecars, and optional extensions without copying EPUB, PDF, or other book payloads. Format v2 stores dictionary payloads in the local content-addressed store alongside the ZIP archives, so the `data/` directory must stay together. Existing format v1 backups, which store dictionaries inside each ZIP, remain restorable. Restoring a recovery backup modifies the mounted Kobo only after an explicit preview and confirmation, and first creates a safety backup of the device's current state.
 
+Restore confirmation applies to the backup and mounted Kobo shown in the preview. If you change devices, reopen the preview before confirming. Restoring settings keeps the destination Kobo’s device ID and model. API clients must pass the preview's `target_token` in the restore request. Optional plugin recovery restores complete missing plugins and leaves existing plugin directories alone.
+
 The theme defaults to **Auto**, following the browser's reported light/dark preference, including changes while the page is open. Choose **Auto**, **Light**, or **Dark** in **Settings → Appearance**; the choice is saved in that browser. Firefox's website appearance setting can override the desktop theme.
 
 ## Development
@@ -89,6 +91,8 @@ timestamps/durations are skipped, and page totals above 1,000,000 are treated as
 unknown pagination.
 
 The app works when the Kobo is not connected. While the backend is running, it checks a mounted Kobo on startup and every 15 seconds, even with no browser tabs open, and imports a new local snapshot when the KOReader database or normalized book metadata has changed; it also refreshes changed EPUB cover art without creating an otherwise identical snapshot. Failed checks are logged and retried on the next check. A previously unassigned Kobo still needs a manual import to choose its device identity before automatic imports can begin. The device status shows whether the connected Kobo matches the latest imported snapshot, and the app continues showing the latest local snapshot if no device is present. macOS uses `/Volumes/KOBOeReader`; Linux checks active mounts under `/media`, `/run/media`, and `/mnt`; Windows scans mounted drive letters such as `E:\` for a Kobo volume or KOReader statistics database.
+
+When you choose a device during a manual Kobo import, KoStats remembers the assignment for subsequent imports and backups. If an older manual import has no saved association, select the existing device once on the next manual import. Creating or previewing a backup does not register a new Kobo for automatic imports.
 
 Set `KOSTATS_KOBO_VOLUME` to override auto-detection, for example `KOSTATS_KOBO_VOLUME=E:\` on Windows, `KOSTATS_KOBO_VOLUME=/Volumes/KOBOeReader` on macOS, or `KOSTATS_KOBO_VOLUME=/media/$USER/KOBOeReader` on Linux.
 

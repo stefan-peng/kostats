@@ -150,6 +150,7 @@ def main() -> int:
                 str(args.frontend_port),
                 "--strictPort",
             ],
+            {"KOSTATS_BACKEND_PORT": str(args.backend_port)},
         ),
     ]
     stopping = False

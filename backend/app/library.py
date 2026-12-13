@@ -25,9 +25,13 @@ def partial_md5(path: Path) -> str:
 @lru_cache(maxsize=4096)
 def cached_partial_md5(path: Path, fingerprint: tuple) -> str:
     # KOReader frontend/util.lua partialMD5: its 32-bit shift at i=-1 is zero.
-    digest = hashlib.md5()
+    return sampled_md5(path, first_offset=0)
+
+
+def sampled_md5(path: Path, *, first_offset: int) -> str:
+    digest = hashlib.md5(usedforsecurity=False)
     with path.open('rb') as handle:
-        for offset in [0] + [1024 * 4**i for i in range(11)]:
+        for offset in [first_offset] + [1024 * 4**i for i in range(11)]:
             handle.seek(offset)
             sample = handle.read(1024)
             if not sample:

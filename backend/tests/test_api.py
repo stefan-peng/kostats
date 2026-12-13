@@ -800,7 +800,7 @@ def test_recovery_backup_preview_and_restore_endpoints(monkeypatch, tmp_path: Pa
 
     restored = client.post(
         f"/api/backups/{backup_id}/restore",
-        json={"confirmed": True, "restore_optional_extensions": False},
+        json={"confirmed": True, "restore_optional_extensions": False, "target_token": preview.json()["target_token"]},
     )
     assert restored.status_code == 200
     assert restored.json()["restored"]["sidecars"] == 1
@@ -887,3 +887,93 @@ def test_dashboard_cache_evicts_old_libraries(monkeypatch, tmp_path: Path):
         assert len(calls) == 6
     finally:
         main_module.cached_dashboard.cache_clear()
+
+
+def test_restore_requires_preview_of_current_kobo_at_same_mount(monkeypatch, tmp_path: Path) -> None:
+    volume = tmp_path / "Kobo"
+    monkeypatch.setenv("KOSTATS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("KOSTATS_KOBO_VOLUME", str(volume))
+    write_kobo_identity(volume, model="Clara", device_id="first")
+    client = TestClient(app, base_url="http://127.0.0.1")
+    backup = client.post("/api/backups/kobo").json()["backup"]
+    route = f"/api/backups/{backup['id']}/restore"
+    token = client.get(route + "-preview").json()["target_token"]
+    assert client.post(route, json={"confirmed": True}).status_code == 409
+    write_kobo_identity(volume, model="Clara", device_id="second")
+    response = client.post(route, json={"confirmed": True, "target_token": token})
+    assert response.status_code == 409
+    assert "second" in (volume / ".adds/koreader/settings.reader.lua").read_text()
+    assert len(client.get("/api/backups").json()["backups"]) == 1
+    fresh = client.get(route + "-preview").json()
+    assert fresh["device_warning"]
+    assert client.post(route, json={"confirmed": True, "target_token": fresh["target_token"]}).status_code == 200
+
+
+def test_auto_import_does_not_assign_an_unknown_kobo_to_the_only_history(monkeypatch, tmp_path: Path) -> None:
+    volume = tmp_path / "Kobo"
+    monkeypatch.setenv("KOSTATS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("KOSTATS_KOBO_VOLUME", str(volume))
+    settings = volume / ".adds/koreader/settings"
+    settings.mkdir(parents=True)
+    db = settings / "statistics.sqlite3"
+    create_api_fixture(db, title="Original")
+    write_kobo_identity(volume, model="Clara", device_id="first")
+    main_module.post_import_kobo()
+    write_kobo_identity(volume, model="Clara", device_id="second")
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE book SET title = 'Other'")
+    assert main_module.post_auto_import_kobo()["reason"] == "device_unassigned"
+    backup = main_module.post_backup_kobo()["backup"]
+    main_module.get_restore_preview(backup["id"])
+    assert main_module.post_auto_import_kobo()["reason"] == "device_unassigned"
+    assert len(main_module.get_snapshots()["snapshots"]) == 1
+    assert main_module.get_dashboard()["books"][0]["title"] == "Original"
+
+
+def test_manual_assignment_survives_backup_preview_and_reconnect(monkeypatch, tmp_path: Path) -> None:
+    volume = tmp_path / "Kobo"
+    monkeypatch.setenv("KOSTATS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("KOSTATS_KOBO_VOLUME", str(volume))
+    settings = volume / ".adds/koreader/settings"
+    settings.mkdir(parents=True)
+    create_api_fixture(settings / "statistics.sqlite3", duration=100)
+    write_kobo_identity(volume, model="Clara", device_id="first")
+    first = main_module.post_import_kobo(main_module.DeviceAssignmentRequest(new_device_label="Blue"))
+    assigned = first["snapshot"]["device_id"]
+    backup = main_module.post_backup_kobo()["backup"]
+    assert backup["device_id"] == assigned
+    assert main_module.get_restore_preview(backup["id"])["current_device"]["id"] == assigned
+    assert main_module.post_auto_import_kobo()["reason"] == "unchanged"
+    assert main_module.get_dashboard()["summary"]["total_time_seconds"] == 100
+    assert len(main_module.get_devices()["devices"]) == 1
+    with sqlite3.connect(settings / "statistics.sqlite3") as connection:
+        connection.execute("UPDATE page_stat SET period = 200")
+    assert main_module.post_auto_import_kobo()["snapshot"]["device_id"] == assigned
+    assert main_module.get_dashboard()["summary"]["total_time_seconds"] == 200
+
+
+def test_cross_device_restore_keeps_target_assignment_and_restores_preferences(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("KOSTATS_DATA_DIR", str(tmp_path / "data"))
+    source, target = tmp_path / "first", tmp_path / "second"
+    for volume in (source, target):
+        settings = volume / ".adds/koreader/settings"
+        settings.mkdir(parents=True)
+        create_api_fixture(settings / "statistics.sqlite3", title=volume.name)
+        (settings.parent / "settings.reader.lua").write_text(
+            f'return {{ device_id = "{volume.name}", device_model = "Model {volume.name}", '
+            f'favorite = "{volume.name}" }}'
+        )
+        monkeypatch.setenv("KOSTATS_KOBO_VOLUME", str(volume))
+        main_module.post_import_kobo()
+    store = main_module.backup_store()
+    identifier = store.create_from_kobo(source)["backup"]["id"]
+    preview = store.restore_preview(identifier, target)
+    store.restore(identifier, confirmed=True, target_token=preview["target_token"],
+                  restore_extensions=False, volume=target)
+    restored = (target / ".adds/koreader/settings.reader.lua").read_text()
+    assert '["favorite"] = "first"' in restored
+    assert '["device_id"] = "second"' in restored
+    assert '["device_model"] = "Model second"' in restored
+    result = main_module.post_auto_import_kobo()
+    assert result["snapshot"]["device_id"] == preview["current_device"]["id"]
+    assert result["snapshot"]["device_label"] == "Model second"

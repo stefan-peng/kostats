@@ -19,7 +19,7 @@ from .config import (
     kobo_volume_is_default_mount_path,
 )
 from .covers import populate_cover_cache
-from .devices import LEGACY_DEVICE_ID, DeviceRegistry, detect_device_identity
+from .devices import LEGACY_DEVICE_ID, DeviceRegistry, detect_device_identity, stable_id
 from .errors import ImportError
 from .persistence import index_lock
 from .storage import SnapshotStore, combined_content_hash, copy_sqlite_database, hash_file
@@ -138,7 +138,9 @@ def import_from_kobo(store: SnapshotStore, volume: Path | None = None, device: d
 
     root = Path(status["mount_path"])
     with DEVICE_LOCK, index_lock(store.root / ".device-operation"):
-        device = device or DeviceRegistry(store.root).ensure_for_volume(root)
+        registry = DeviceRegistry(store.root)
+        detected_id = str(detect_device_identity(root)["id"]) if device else None
+        device = device or registry.ensure_for_volume(root)
         sidecar_snapshot = build_sidecar_snapshot(root)
         try:
             populate_cover_cache(root, sidecar_snapshot["records"], store.root)
@@ -152,6 +154,8 @@ def import_from_kobo(store: SnapshotStore, volume: Path | None = None, device: d
             sidecar_payload=sidecar_payload,
             device=device,
         )
+        if detected_id:
+            registry.assign_volume(detected_id, device["id"])
     logger.info("Imported Kobo snapshot %s", meta.id)
     return {"snapshot": meta.__dict__, "device": status}
 
@@ -187,33 +191,30 @@ def device_from_snapshot_history(
 def resolve_auto_import_device(
     store: SnapshotStore,
     registry: DeviceRegistry,
-    detected: dict[str, str | None],
+    volume: Path,
+    source: Path,
 ) -> dict[str, Any] | None:
+    detected = detect_device_identity(volume)
     detected_id = str(detected["id"])
-    detected_device = registry.resolve(detected_id)
-    snapshots = [snapshot for snapshot in store.list_snapshots() if snapshot.get("source") in KOBO_SNAPSHOT_SOURCES]
-    detected_snapshot = next(
-        (
-            snapshot
-            for snapshot in snapshots
-            if snapshot.get("device_id") == detected_id
-        ),
-        None,
-    )
-    if detected_snapshot is not None:
-        return device_from_snapshot_history(registry, detected, detected_snapshot)
+    device_id = registry.assigned_id(detected_id)
+    if device := registry.resolve(device_id):
+        return device
 
-    if detected_device is not None:
-        return detected_device
-
-    history_by_device: dict[str, dict[str, Any]] = {}
-    for snapshot in snapshots:
-        if device_id := snapshot.get("device_id"):
-            history_by_device.setdefault(str(device_id), snapshot)
-    if len(history_by_device) == 1:
-        return device_from_snapshot_history(registry, detected, next(iter(history_by_device.values())))
-
-    return detected_device
+    # Only continue anonymous legacy history at its original database path.
+    # A hardware identity or explicit assignment must never inherit it by count.
+    path_identity = stable_id("kobo", f"{detected['model'] or 'unknown'}:{volume}")
+    for snapshot in store.list_snapshots():
+        if snapshot.get("source") not in KOBO_SNAPSHOT_SOURCES:
+            continue
+        if snapshot.get("device_id") == device_id:
+            return device_from_snapshot_history(registry, detected, snapshot)
+        if (
+            device_id == detected_id == path_identity
+            and snapshot.get("device_id") == LEGACY_DEVICE_ID
+            and snapshot.get("source_path") == str(source)
+        ):
+            return device_from_snapshot_history(registry, detected, snapshot)
+    return None
 
 
 @observed("device.auto_import_from_kobo")
@@ -263,8 +264,7 @@ def _auto_import_from_kobo(store: SnapshotStore, status: dict[str, Any]) -> dict
     source = Path(status["selected_path"])
     with AUTO_IMPORT_LOCK, index_lock(store.root / ".device-operation"):
         registry = DeviceRegistry(store.root)
-        detected = detect_device_identity(Path(status["mount_path"]))
-        device = resolve_auto_import_device(store, registry, detected)
+        device = resolve_auto_import_device(store, registry, Path(status["mount_path"]), source)
         if device is None:
             result["reason"] = "device_unassigned"
             return result

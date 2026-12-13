@@ -706,6 +706,8 @@ export interface components {
             missing_matches: components["schemas"]["RestoreMatch"][];
             /** Required Bytes */
             required_bytes: number;
+            /** Target Token */
+            target_token: string;
             /** Version Warning */
             version_warning: boolean;
         };
@@ -721,6 +723,8 @@ export interface components {
              * @default false
              */
             restore_optional_extensions?: boolean;
+            /** Target Token */
+            target_token?: string | null;
         };
         /** RestoreResult */
         RestoreResult: {

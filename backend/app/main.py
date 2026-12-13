@@ -167,6 +167,7 @@ def known_device_rows() -> list[dict]:
 
 
 class RestoreRequest(BaseModel):
+    target_token: str | None = None
     confirmed: bool = False
     restore_optional_extensions: bool = False
 
@@ -536,6 +537,7 @@ def post_restore_backup(backup_id: str, request: RestoreRequest) -> dict:
         return backup_store().restore(
             backup_id,
             confirmed=request.confirmed,
+            target_token=request.target_token,
             restore_extensions=request.restore_optional_extensions,
         )
     except BackupError as exc:

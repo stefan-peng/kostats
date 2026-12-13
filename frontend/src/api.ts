@@ -74,12 +74,14 @@ export function getRestorePreview(backupId: string): Promise<RestorePreview> {
 export function restoreBackup(
   backupId: string,
   restoreOptionalExtensions: boolean,
+  targetToken: string,
 ): Promise<RestoreResult> {
   return request<RestoreResult>(`/api/backups/${encodeURIComponent(backupId)}/restore`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       confirmed: true,
+      target_token: targetToken,
       restore_optional_extensions: restoreOptionalExtensions,
     }),
   });

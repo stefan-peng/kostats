@@ -2411,6 +2411,40 @@ describe("App", () => {
     expect(dashboardRequests).toContain("/api/dashboard?snapshot_id=latest&device_id=all");
   });
 
+  it("refreshes All devices when moving a snapshot changes the aggregate", async () => {
+    const snapshot = populatedDashboard.snapshot;
+    const moved = { ...snapshot, device_id: travelDeviceSummary.id, device_label: travelDeviceSummary.label };
+    const aggregate = {
+      ...populatedDashboard,
+      snapshot: { ...snapshot, id: "aggregate", device_id: "all", source: "aggregate" },
+    };
+    let reassigned = false;
+    mockFetch((url, init) => {
+      if (url.startsWith("/api/device/status")) {
+        return { mounted: false, background_import: { revision: 1, matches_device: false, error: null } };
+      }
+      if (url === `/api/snapshots/${snapshot.id}/device` && init?.method === "PATCH") {
+        reassigned = true;
+        return { snapshot: moved };
+      }
+      if (url.startsWith("/api/snapshots")) {
+        return { snapshots: [reassigned ? moved : snapshot, { ...moved, id: "another" }] };
+      }
+      if (url.startsWith("/api/dashboard")) {
+        return reassigned ? { ...aggregate, summary: { ...aggregate.summary, total_time_label: "2h 00m" } } : aggregate;
+      }
+      return {};
+    });
+
+    render(<App />);
+    await screen.findByText("Recent books");
+    await userEvent.click(screen.getByRole("link", { name: /Snapshots/i }));
+    await selectRadixOption(`Device for ${snapshot.id}`, "Travel Kobo");
+    await waitFor(() => expect(reassigned).toBe(true));
+    await userEvent.click(screen.getByRole("link", { name: /Overview/i }));
+    expect((await screen.findAllByText("2h 00m")).length).toBeGreaterThan(0);
+  });
+
   it("creates, previews, confirms, and reports a recovery restore", async () => {
     const mountedStatus = {
       mount_path: "/Volumes/KOBOeReader",
@@ -2422,6 +2456,7 @@ describe("App", () => {
       candidates: [],
     };
     let restoreBody: Record<string, unknown> | null = null;
+    let targetChanged = true;
     mockFetch((url, init) => {
       if (url.startsWith("/api/device/status")) return mountedStatus;
       if (url.startsWith("/api/import/kobo/auto")) {
@@ -2437,6 +2472,7 @@ describe("App", () => {
       if (url.endsWith("/restore-preview")) {
         return {
           backup: recoveryBackup,
+          target_token: targetChanged ? "original-target" : "previewed-target",
           device: mountedStatus,
           current_koreader_version: "v2026.04",
           version_warning: true,
@@ -2451,6 +2487,7 @@ describe("App", () => {
       }
       if (url.endsWith("/restore") && init?.method === "POST") {
         restoreBody = JSON.parse(String(init.body));
+        if (targetChanged) return new Error("Restore target changed. Preview the backup again.");
         return {
           restored: { settings: 4, databases: 2, sidecars: 1 },
           skipped: { sidecars: 1, extensions: 0 },
@@ -2496,11 +2533,24 @@ describe("App", () => {
     );
     await userEvent.click(within(preview).getByRole("button", { name: "Restore backup" }));
 
+    expect(await within(preview).findByText(/Restore target changed/)).toBeInTheDocument();
+    expect(restoreBody).toMatchObject({ target_token: "original-target" });
+    await userEvent.keyboard("{Escape}");
+    targetChanged = false;
+    await userEvent.click(screen.getByRole("button", { name: "Restore" }));
+    const refreshed = await screen.findByRole("dialog", { name: "Restore preview" });
+    expect(screen.queryByText(/Restore target changed/)).not.toBeInTheDocument();
+    expect(within(refreshed).getByRole("button", { name: "Restore backup" })).toBeDisabled();
+    await userEvent.click(within(refreshed).getByRole("checkbox", { name: /Restore optional extensions/i }));
+    await userEvent.click(within(refreshed).getByRole("checkbox", { name: /I understand this will modify/i }));
+    await userEvent.click(within(refreshed).getByRole("button", { name: "Restore backup" }));
+
     expect((await screen.findAllByText("Restore complete")).length).toBeGreaterThan(0);
     expect(screen.getByText(/20260611T120000Z/)).toBeInTheDocument();
     expect(screen.getByText(/Eject the Kobo and restart KOReader/)).toBeInTheDocument();
     expect(restoreBody).toEqual({
       confirmed: true,
+      target_token: "previewed-target",
       restore_optional_extensions: true,
     });
   });

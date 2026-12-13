@@ -19,10 +19,11 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Callable, ContextManager, Iterable, Iterator
 
-from .devices import DeviceRegistry
 from .device import DEVICE_LOCK, device_status
+from .devices import DeviceRegistry, detect_device_identity
 from .errors import BackupError
-from .lua_table import LuaTableError, decode_string, parse_lua_table
+from .library import partial_md5, sampled_md5
+from .lua_table import MAX_SOURCE_BYTES, LuaTableError, decode_string, parse_lua_table, read_lua_source
 from .persistence import atomic_json, index_lock
 from .sidecars import normalize_sidecar, sidecar_candidates
 from .storage import copy_sqlite_database
@@ -103,17 +104,19 @@ def hash_stream(source: BinaryIO, output: BinaryIO | None = None, *, maximum_byt
     return digest.hexdigest(), size
 
 
-def partial_md5(path: Path) -> str:
-    digest = hashlib.md5(usedforsecurity=False)
-    with path.open("rb") as handle:
-        for exponent in range(-1, 11):
-            offset = 1024 * (4**exponent)
-            handle.seek(int(offset))
-            sample = handle.read(1024)
-            if not sample:
-                break
-            digest.update(sample)
-    return digest.hexdigest()
+def restore_target_token(volume: Path, identifier: str) -> str:
+    """Bind confirmation to the physical mount and backup, independent of display labels."""
+    try:
+        root = volume.resolve(strict=True)
+        stat = root.stat()
+        koreader = (root / ".adds/koreader").stat()
+        identity = detect_device_identity(root)
+        version = root / ".kobo/version"
+        signature = version.read_bytes() if version.is_file() else b""
+    except OSError as exc:
+        raise BackupError("Cannot verify the mounted Kobo. Reconnect it and preview again.") from exc
+    fields = [identifier, str(root), stat.st_dev, stat.st_ino, koreader.st_ino, identity["id"]]
+    return sha256_bytes(json.dumps(fields).encode() + signature)
 
 
 def normalized_text(value: str | None) -> str | None:
@@ -287,6 +290,7 @@ def sidecar_record(volume: Path, source_path: Path) -> dict[str, Any]:
         "archive_path": f"payload/sidecars/{source}",
         "source_path": source,
         "source_mode": mode,
+        "checksum_algorithm": "koreader",
         "doc_path": doc_path,
         "partial_md5_checksum": checksum,
         "title": normalized.get("title"),
@@ -402,7 +406,7 @@ class RecoveryBackupStore:
         device_id = item.get("device_id") or fallback["id"]
         device = registry.resolve(device_id)
         if device is None:
-            device = {**fallback, "id": device_id}
+            device = {**fallback, "id": device_id, "label": item.get("device_label") or fallback["label"]}
         return {
             **item,
             "format_version": self.summary_format_version(item),
@@ -447,7 +451,7 @@ class RecoveryBackupStore:
         payloads: list[tuple[Path, str, str]] = []
         sidecars: list[dict[str, Any]] = []
         credentials_included = False
-        device = DeviceRegistry(self.root).ensure_for_volume(volume)
+        device = DeviceRegistry(self.root).describe_volume(volume)
 
         def add_path(source_path: Path, archive_name: str, category: str) -> None:
             nonlocal credentials_included
@@ -482,7 +486,7 @@ class RecoveryBackupStore:
             payloads = [
                 payload
                 for payload in payloads
-                if payload[1] != f"payload/koreader/settings/{name}"
+                if payload[1] not in {f"payload/koreader/settings/{name}", f"payload/koreader/settings/{name}-journal"}
             ]
             payloads.append((prepared, f"payload/koreader/settings/{name}", "databases"))
 
@@ -576,19 +580,37 @@ class RecoveryBackupStore:
                 (
                     item
                     for item in index["backups"]
-                    if item.get("content_hash") == manifest["content_hash"]
+                    if not force and item.get("content_hash") == manifest["content_hash"]
                     and item.get("device_id") == manifest.get("device_id")
                     and self.summary_format_version(item) == manifest["format_version"]
+                    and self._usable_duplicate(item, manifest)
                 ),
                 None,
             )
-            if duplicate and not force:
+            if duplicate:
                 archive_path.unlink(missing_ok=True)
                 return {"created": False, "backup": duplicate}
             summary = self._summary(manifest, archive_path)
             index["backups"].append(summary)
             self.save_index(index)
         return {"created": True, "backup": summary}
+
+    def _usable_duplicate(self, item: dict[str, Any], current: dict[str, Any]) -> bool:
+        # Never discard the freshly written archive based on the index alone.
+        try:
+            manifest, archive = self.load_archive(item["id"])
+            with archive:
+                if manifest.get("content_hash") != current["content_hash"]:
+                    return False
+                if [p["path"] for p in manifest["payloads"]] != [p["path"] for p in current["payloads"]]:
+                    return False
+                # Payload hashes alone don't capture derived sidecar checksums.
+                if manifest.get("sidecars") != current["sidecars"]:
+                    return False
+                self.validate_archive(manifest, archive)
+        except (BackupError, OSError, KeyError, ValueError, TypeError, EOFError, zipfile.BadZipFile, zlib.error):
+            return False
+        return True
 
     def _summary(self, manifest: dict[str, Any], archive_path: Path) -> dict[str, Any]:
         return {
@@ -652,17 +674,19 @@ class RecoveryBackupStore:
         if not status["mounted"]:
             raise BackupError(f"Kobo is not mounted at {status['mount_path']}")
         root = Path(status["mount_path"])
+        token = restore_target_token(root, identifier)
         manifest, archive = self.load_archive(identifier)
         try:
             self.validate_archive(manifest, archive)
+            matches = match_sidecars(root, manifest.get("sidecars", []), archive)
         finally:
             archive.close()
-        matches = match_sidecars(root, manifest.get("sidecars", []))
         current_version = detect_koreader_version(root / ".adds/koreader")
-        current_device = DeviceRegistry(self.root).ensure_for_volume(root)
+        current_device = DeviceRegistry(self.root).describe_volume(root)
         backup_version = manifest.get("koreader_version")
         required_bytes = sum(item.get("size", 0) for item in manifest.get("payloads", []))
         return {
+            "target_token": token,
             "backup": self.resolve(identifier),
             "device": status,
             "current_koreader_version": current_version,
@@ -682,6 +706,7 @@ class RecoveryBackupStore:
         *,
         confirmed: bool,
         restore_extensions: bool,
+        target_token: str | None = None,
         volume: Path | None = None,
     ) -> dict[str, Any]:
         if not confirmed:
@@ -694,16 +719,23 @@ class RecoveryBackupStore:
         if not koreader_root.is_dir():
             raise BackupError("KOReader was not found under .adds/koreader on the mounted Kobo.")
 
+        def verify_target() -> None:
+            if not target_token or target_token != restore_target_token(root, identifier):
+                raise BackupError("Restore target changed or preview is missing. Preview the backup again.")
+
         with DEVICE_LOCK, index_lock(self.root / ".device-operation"):
+            verify_target()
             manifest, archive = self.load_archive(identifier)
             try:
                 self.validate_archive(manifest, archive)
-                matches = match_sidecars(root, manifest.get("sidecars", []))
+                matches = match_sidecars(root, manifest.get("sidecars", []), archive)
                 required_bytes = sum(item.get("size", 0) for item in manifest.get("payloads", []))
                 if shutil.disk_usage(root).free < required_bytes:
                     raise BackupError("The Kobo does not have enough free space for this restore.")
+                verify_target()
                 verify_writable(root)
                 safety = self._create(root, source="pre-restore-safety", force=True)["backup"]
+                verify_target()
                 result = apply_restore(
                     root,
                     manifest,
@@ -765,8 +797,30 @@ def scan_books(volume: Path) -> list[dict[str, Any]]:
     return books
 
 
-def match_sidecars(volume: Path, sidecars: list[dict[str, Any]]) -> dict[str, Any]:
+def legacy_calculated_checksum(sidecar: dict[str, Any], archive: zipfile.ZipFile) -> bool:
+    # Old archives only used the offset-256 algorithm when the Lua file
+    # contained no KOReader checksum. Never reinterpret a stored KOReader hash.
+    if "checksum_algorithm" in sidecar:
+        return False
+    found = False
+    for name in sidecar.get("files", []):
+        if not (PurePosixPath(name).name.startswith("metadata.") or name == sidecar.get("archive_path")):
+            continue
+        if not name.endswith(".lua"):
+            continue
+        with archive.open(name) as source:
+            data = source.read(MAX_SOURCE_BYTES + 1)
+        if len(data) > MAX_SOURCE_BYTES or b"partial_md5_checksum" in data:
+            return False
+        found = True
+    return found
+
+
+def match_sidecars(
+    volume: Path, sidecars: list[dict[str, Any]], archive: zipfile.ZipFile | None = None,
+) -> dict[str, Any]:
     books = scan_books(volume)
+    legacy_hashes: dict[str, list[dict[str, Any]]] | None = None
     by_hash: dict[str, list[dict[str, Any]]] = {}
     for book in books:
         by_hash.setdefault(book["partial_md5_checksum"], []).append(book)
@@ -776,6 +830,18 @@ def match_sidecars(volume: Path, sidecars: list[dict[str, Any]]) -> dict[str, An
     for sidecar in sidecars:
         checksum = sidecar.get("partial_md5_checksum")
         candidates = by_hash.get(checksum, []) if checksum else []
+        if checksum and not candidates and archive is not None and legacy_calculated_checksum(sidecar, archive):
+            if legacy_hashes is None:
+                legacy_hashes = {}
+                for book in books:
+                    try:
+                        old_hash = sampled_md5(Path(book["path"]), first_offset=256)
+                    except OSError:
+                        continue
+                    legacy_hashes.setdefault(old_hash, []).append(book)
+            candidates = legacy_hashes.get(checksum, [])
+            if len(candidates) == 1:
+                checksum = candidates[0]["partial_md5_checksum"]
         base = {
             "source_path": sidecar.get("source_path"),
             "old_doc_path": sidecar.get("doc_path"),
@@ -835,12 +901,31 @@ def write_payload(destination: Path, payload: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def write_stream(destination: Path, source: BinaryIO) -> None:
+def prepare_database_replacement(destination: Path) -> None:
+    # A safety backup already captured committed WAL frames. Checkpoint them
+    # before replacement so even a failed rename leaves a complete old DB.
+    companions = [destination.with_name(destination.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+    if not any(path.exists() for path in companions):
+        return
+    if destination.is_file():
+        try:
+            with closing(sqlite3.connect(destination, timeout=1)) as connection:
+                if connection.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                    raise BackupError(f"Database is busy: {destination.name}")
+        except sqlite3.Error as exc:
+            raise BackupError(f"Could not close the journal for {destination.name}.") from exc
+    for path in companions:
+        path.unlink(missing_ok=True)
+
+
+def write_stream(destination: Path, source: BinaryIO, *, database: bool = False) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(f".{destination.name}.kostats.tmp")
     try:
         with temporary.open("wb") as target:
             shutil.copyfileobj(source, target, length=1024 * 1024)
+        if database:
+            prepare_database_replacement(destination)
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
@@ -931,6 +1016,42 @@ def dump_lua(value: Any, indent: int = 0) -> str:
     raise BackupError(f"Unsupported Lua value in recovery backup: {type(value).__name__}")
 
 
+def settings_for_target(
+    payload: bytes, destination: Path, replacements: dict[str, str], unmatched: set[str],
+) -> bytes:
+    """Keep the target's top-level hardware fields when transferring reader settings."""
+    keys = ("device_id", "device_model", "device", "product")
+    try:
+        if len(payload) > MAX_SOURCE_BYTES:
+            raise LuaTableError("Reader settings exceed the size limit")
+        saved = payload.decode("utf-8")
+        current = read_lua_source(destination) if destination.is_file() else "return {}"
+        try:
+            settings = parse_lua_table(saved)
+            target = parse_lua_table(current)
+        except LuaTableError:
+            if all(lua_string_field(saved, key) == lua_string_field(current, key) for key in keys):
+                return rewrite_lua_paths(payload, replacements, unmatched)
+            raise
+        # An empty Lua table is parsed as an empty list.
+        if settings == []:
+            settings = {}
+        if target == []:
+            target = {}
+        if not isinstance(settings, dict) or not isinstance(target, dict):
+            raise LuaTableError("Expected reader settings tables")
+    except (OSError, UnicodeError, LuaTableError) as exc:
+        raise BackupError("Could not safely preserve the target Kobo identity in reader settings.") from exc
+
+    rewritten = rewrite_lua_value(settings, replacements, unmatched)
+    for key in keys:
+        if isinstance(target.get(key), str):
+            rewritten[key] = target[key]
+        elif isinstance(rewritten.get(key), str):
+            del rewritten[key]
+    return ("return " + dump_lua(rewritten) + "\n").encode("utf-8")
+
+
 def apply_restore(
     volume: Path,
     manifest: dict[str, Any],
@@ -960,6 +1081,20 @@ def apply_restore(
     restored = Counter()
     failed: list[dict[str, str]] = []
 
+    # Resolve identity before writing any payloads, including the databases.
+    reader_settings = "payload/koreader/settings.reader.lua"
+    prepared_settings = None
+    for item in manifest.get("payloads", []):
+        if item["path"] == reader_settings:
+            destination = safe_destination(koreader_root, "settings.reader.lua")
+            with open_payload(item, archive) as source:
+                prepared_settings = settings_for_target(
+                    source.read(MAX_SOURCE_BYTES + 1), destination, replacements, unmatched,
+                )
+            break
+
+    existing_plugins: dict[Path, bool] = {}
+    skipped_extensions = 0
     sidecar_paths = {
         payload_path
         for sidecar in manifest.get("sidecars", [])
@@ -972,25 +1107,34 @@ def apply_restore(
             continue
         if category == "extensions":
             if not restore_extensions:
+                skipped_extensions += 1
                 continue
             relative = archive_path.removeprefix("payload/extensions/")
             destination = safe_destination(koreader_root, relative)
             path_parts = PurePosixPath(relative).parts
             if len(path_parts) >= 2 and path_parts[0] == "plugins":
                 plugin_root = safe_destination(koreader_root, str(PurePosixPath(*path_parts[:2])))
-                if plugin_root.exists():
+                # A directory created by an earlier file in this restore is ours.
+                if plugin_root not in existing_plugins:
+                    existing_plugins[plugin_root] = plugin_root.exists()
+                if existing_plugins[plugin_root]:
+                    skipped_extensions += 1
                     continue
             if destination.exists():
+                skipped_extensions += 1
                 continue
         else:
             relative = archive_path.removeprefix("payload/koreader/")
             destination = safe_destination(koreader_root, relative)
         try:
-            with open_payload(item, archive) as source:
-                if destination.suffix == ".lua":
-                    write_payload(destination, rewrite_lua_paths(source.read(), replacements, unmatched))
-                else:
-                    write_stream(destination, source)
+            if archive_path == reader_settings and prepared_settings is not None:
+                write_payload(destination, prepared_settings)
+            else:
+                with open_payload(item, archive) as source:
+                    if destination.suffix == ".lua":
+                        write_payload(destination, rewrite_lua_paths(source.read(), replacements, unmatched))
+                    else:
+                        write_stream(destination, source, database=category == "databases")
             restored[category] += 1
         except (OSError, KeyError, BackupError) as exc:
             failed.append({"path": archive_path, "error": str(exc)})
@@ -1028,7 +1172,7 @@ def apply_restore(
         },
         "skipped": {
             "sidecars": skipped_sidecars,
-            "extensions": 0 if restore_extensions else manifest.get("counts", {}).get("extensions", 0),
+            "extensions": skipped_extensions,
         },
         "failed": failed,
     }

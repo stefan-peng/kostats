@@ -844,18 +844,21 @@ def build_dashboard(
         if event["interval"] is not None:
             day_intervals[(event["started_at"].date().isoformat(), merged_book_ids_by_source[event["book_id"]])].append(event["interval"])
     day_pages: dict[str, float] = defaultdict(float)
+    coverage_by_book: dict[str, dict[str, float]] = defaultdict(dict)
     for (day, book_id), intervals in day_intervals.items():
+        fraction = coverage(intervals)
+        coverage_by_book[book_id][day] = fraction
         if page_totals[book_id]:
-            day_pages[day] += coverage(intervals) * page_totals[book_id]
+            day_pages[day] += fraction * page_totals[book_id]
     month_pages: dict[str, float] = defaultdict(float)
     for day, pages in day_pages.items():
         month_pages[day[:7]] += pages
     for book in book_stats:
-        book["_day_coverage"] = {
-            day: coverage(intervals) for (day, book_id), intervals in day_intervals.items() if book_id == book["id"]
-        }
+        fractions = coverage_by_book.get(book["id"], {})
+        if include_all_sessions:
+            book["_day_coverage"] = fractions
         for activity in book["recent_activity"]:
-            activity["pages"] = round(coverage(day_intervals.get((activity["date"], book["id"]), [])) * (book["total_pages"] or 0), 2)
+            activity["pages"] = round(fractions.get(activity["date"], 0) * (book["total_pages"] or 0), 2)
 
     book_stats = sorted(book_stats, key=lambda item: item["last_open"] or "", reverse=True)
     active_books = [book for book in book_stats if book["time_seconds"] > 0]
@@ -954,9 +957,6 @@ def build_dashboard(
     }
     if include_all_sessions:
         dashboard["_all_sessions"] = sessions
-    else:
-        for book in book_stats:
-            book.pop("_day_coverage", None)
     return dashboard
 
 
@@ -1185,10 +1185,6 @@ def aggregate_dashboards(
     for day, pages in day_pages.items():
         month_pages[day[:7]] += pages
     merged_books = sorted(merged_books, key=lambda item: item.get("last_open") or "", reverse=True)
-    merged_id_by_source: dict[str, str] = {}
-    for book in merged_books:
-        for source_book_id in book.get("source_book_ids", []):
-            merged_id_by_source[str(source_book_id)] = book["id"]
 
     aggregate_page_totals = {book["id"]: book["total_pages"] for book in merged_books}
     aggregate_sessions: list[dict[str, Any]] = []
@@ -1357,8 +1353,9 @@ def aggregate_dashboards(
                         "level": calendar_level(day_seconds[key], max_day_seconds),
                         "book_ids": sorted(
                             {
-                                merged_id_by_source.get(source_book_id, source_book_id)
-                                for source_book_id in day_book_ids[key]
+                                aggregate_id_by_device_book_id[device_book_id]
+                                for device_book_id in day_book_ids[key]
+                                if device_book_id in aggregate_id_by_device_book_id
                             },
                             key=book_id_sort_key,
                         ),

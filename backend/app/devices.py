@@ -190,8 +190,29 @@ class DeviceRegistry:
         self.save(payload)
         return device
 
-    def ensure_for_volume(self, volume: Path) -> dict[str, Any]:
+    @serialized("path")
+    def assign_volume(self, detected_id: str, device_id: str) -> None:
+        payload = self.load()
+        payload.setdefault("volume_assignments", {})[detected_id] = device_id
+        self.save(payload)
+
+    def assigned_id(self, detected_id: str) -> str:
+        return self.load().get("volume_assignments", {}).get(detected_id, detected_id)
+
+    def describe_volume(self, volume: Path) -> dict[str, Any]:
+        """Backups and previews must not enroll a new Kobo for auto-import."""
         identity = detect_device_identity(volume)
+        device_id = self.assigned_id(str(identity["id"]))
+        device = self.resolve(device_id)
+        return {
+            **identity,
+            "id": device_id,
+            "label": device["label"] if device else identity["label"],
+            "source": "kobo",
+        }
+
+    def ensure_for_volume(self, volume: Path) -> dict[str, Any]:
+        identity = self.describe_volume(volume)
         return self.upsert(
             device_id=str(identity["id"]),
             label=str(identity["label"] or "Kobo device"),

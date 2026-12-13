@@ -2346,7 +2346,7 @@ function BackupsView({
   busyAction: BusyAction | null;
   onCreate: () => Promise<void>;
   onPreview: (id: string) => Promise<RestorePreview>;
-  onRestore: (id: string, extensions: boolean) => Promise<RestoreResult>;
+  onRestore: (id: string, extensions: boolean, targetToken: string) => Promise<RestoreResult>;
 }) {
   const [preview, setPreview] = useState<RestorePreview | null>(null);
   const [result, setResult] = useState<RestoreResult | null>(null);
@@ -2377,7 +2377,7 @@ function BackupsView({
     if (!preview || !confirmed) return;
     setLocalError(null);
     try {
-      const nextResult = await onRestore(preview.backup.id, restoreExtensions);
+      const nextResult = await onRestore(preview.backup.id, restoreExtensions, preview.target_token);
       setResult(nextResult);
       setPreview(null);
       toast.success("Restore complete");
@@ -2410,7 +2410,7 @@ function BackupsView({
         </CardAction>
       </CardHeader>
       <CardContent className="grid gap-4">
-        {localError ? <ErrorAlert>{localError}</ErrorAlert> : null}
+        {localError && !preview ? <ErrorAlert>{localError}</ErrorAlert> : null}
         {result ? (
           <Alert>
             <CheckCircle2 />
@@ -2473,6 +2473,7 @@ function BackupsView({
                 <DialogDescription>{formatDateTime(preview.backup.created_at)}</DialogDescription>
               </DialogHeader>
               <div className="grid gap-4">
+                {localError ? <ErrorAlert>{localError}</ErrorAlert> : null}
                 {preview.version_warning ? (
                   <ErrorAlert title="Version mismatch">
                     Backup KOReader version {preview.backup.koreader_version} differs from the installed{" "}
@@ -2929,7 +2930,10 @@ function AppContent() {
   const manualImport = useMutation({ mutationFn: importFromKobo });
   const upload = useMutation({ mutationFn: ({ file, assignment }: { file: File; assignment: DeviceAssignment }) => uploadDatabase(file, assignment) });
   const backup = useMutation({ mutationFn: createKoboBackup });
-  const restore = useMutation({ mutationFn: ({ id, extensions }: { id: string; extensions: boolean }) => restoreBackup(id, extensions) });
+  const restore = useMutation({
+    mutationFn: ({ id, extensions, targetToken }: { id: string; extensions: boolean; targetToken: string }) =>
+      restoreBackup(id, extensions, targetToken),
+  });
   const rename = useMutation({ mutationFn: ({ id, label }: { id: string; label: string }) => renameDevice(id, label) });
   const reassign = useMutation({ mutationFn: ({ id, deviceId }: { id: string; deviceId: string }) => reassignSnapshot(id, { device_id: deviceId }) });
   const [importDevice, setImportDevice] = useState("auto");
@@ -3199,10 +3203,10 @@ function AppContent() {
     }
   }
 
-  async function handleRestore(backupId: string, extensions: boolean) {
+  async function handleRestore(backupId: string, extensions: boolean, targetToken: string) {
     setBusyAction("restore");
     try {
-      const result = await restore.mutateAsync({ id: backupId, extensions });
+      const result = await restore.mutateAsync({ id: backupId, extensions, targetToken });
       await client.cancelQueries({ queryKey: ["dashboard-data"] });
       getBackups(deviceFilter)
         .then((backupData) => setBackups(backupData.backups))
@@ -3243,15 +3247,16 @@ function AppContent() {
       const result = await reassign.mutateAsync({ id: snapshotId, deviceId: targetDeviceId });
       await client.cancelQueries({ queryKey: ["dashboard-data"] });
       setSnapshots((current) => current.map((snapshot) => (snapshot.id === snapshotId ? result.snapshot : snapshot)));
-      if (dashboard.snapshot?.id === snapshotId) {
+      if (selectedSnapshotId.current === snapshotId) {
         const nextDevice = result.snapshot.device_id ?? "all";
         await fetchData(nextDevice, snapshotId);
         selectedSnapshotId.current = snapshotId;
         setSnapshotSelection(snapshotId);
         setDeviceFilter(nextDevice);
+      } else {
+        // Moving either device's newest snapshot can change the aggregate.
+        await refresh().catch(reportRefreshError);
       }
-      const deviceData = await getDevices();
-      setDevices(deviceData.devices);
       toast.success("Snapshot reassigned");
     } catch (err) {
       reportActionError("snapshot", err, "The snapshot could not be reassigned.");

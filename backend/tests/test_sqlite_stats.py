@@ -916,3 +916,43 @@ def test_unsupported_schema_reports_clear_error(tmp_path: Path) -> None:
 
     with pytest.raises(UnsupportedSchemaError, match="missing book table"):
         build_dashboard(db_path)
+
+
+def test_calendar_maps_locally_merged_books_to_aggregate_ids(tmp_path: Path) -> None:
+    db = tmp_path / "reading.sqlite3"
+    create_session_db(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE book SET title = 'Shared title'")
+    first = SnapshotMeta("a", "2026-01-01", "kobo", None, str(db), 1, 0, "0", device_id="first")
+    second = SnapshotMeta("b", "2026-01-02", "kobo", None, str(db), 1, 0, "0", device_id="second")
+    dashboards = [build_dashboard(db, snap, include_all_sessions=True) for snap in (first, second)]
+    assert dashboards[0]["books"][0]["id"].startswith("merged:")
+    aggregate = aggregate_dashboards(dashboards, snapshots=[first, second])
+    book, = aggregate["books"]
+    assert len(book["source_book_ids"]) == 4
+    days = aggregate["charts"]["calendar"]["days"]
+    assert days and all(day["book_ids"] == [book["id"]] for day in days)
+
+
+def test_daily_coverage_is_calculated_once_per_active_book_day(tmp_path: Path, monkeypatch) -> None:
+    import backend.app.sqlite_stats as stats
+
+    db = tmp_path / "reading.sqlite3"
+    create_session_db(db)
+    with sqlite3.connect(db) as conn:
+        conn.executemany("INSERT INTO book VALUES (?, ?, 'Author', 0, 100)",
+                         [(i, f"Unopened {i}") for i in range(3, 503)])
+    calls = []
+    calculate = stats.coverage
+
+    def counted(intervals):
+        calls.append(len(intervals))
+        return calculate(intervals)
+
+    monkeypatch.setattr(stats, "coverage", counted)
+    dashboard = build_dashboard(db, include_all_sessions=True)
+    day_count = sum(len(book["_day_coverage"]) for book in dashboard["books"])
+    session_parts = sum(len(session["book_sessions"]) for session in dashboard["_all_sessions"])
+    assert day_count == 2
+    assert len(calls) == day_count + 2 * session_parts
+    assert all(calls)

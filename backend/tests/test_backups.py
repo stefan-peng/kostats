@@ -247,7 +247,9 @@ def test_restore_reads_dictionary_from_content_addressed_store(tmp_path: Path) -
     dictionary = volume / ".adds/koreader/data/dict/custom.dict"
     dictionary.unlink()
 
-    store.restore(backup["id"], confirmed=True, restore_extensions=False, volume=volume)
+    preview = store.restore_preview(backup["id"], volume)
+    store.restore(backup["id"], confirmed=True, target_token=preview["target_token"],
+                  restore_extensions=False, volume=volume)
 
     assert dictionary.read_bytes() == b"dictionary"
 
@@ -263,7 +265,9 @@ def test_v1_backup_restores_inline_dictionary_and_new_backups_use_v2(tmp_path: P
 
     dictionary = volume / ".adds/koreader/data/dict/custom.dict"
     dictionary.unlink()
-    store.restore(legacy_backup["id"], confirmed=True, restore_extensions=False, volume=volume)
+    preview = store.restore_preview(legacy_backup["id"], volume)
+    store.restore(legacy_backup["id"], confirmed=True, target_token=preview["target_token"],
+                  restore_extensions=False, volume=volume)
 
     assert dictionary.read_bytes() == b"dictionary"
 
@@ -458,6 +462,7 @@ def test_restore_rewrites_paths_drops_stale_entries_and_creates_safety_backup(tm
     result = store.restore(
         backup["id"],
         confirmed=True,
+        target_token=store.restore_preview(backup["id"], clean)["target_token"],
         restore_extensions=False,
         volume=clean,
     )
@@ -498,6 +503,7 @@ def test_restore_preserves_non_book_device_paths(tmp_path: Path) -> None:
     store.restore(
         backup["id"],
         confirmed=True,
+        target_token=store.restore_preview(backup["id"], clean)["target_token"],
         restore_extensions=False,
         volume=clean,
     )
@@ -521,6 +527,7 @@ def test_restore_raises_when_a_payload_cannot_be_written(
         store.restore(
             backup["id"],
             confirmed=True,
+            target_token=store.restore_preview(backup["id"], volume)["target_token"],
             restore_extensions=False,
             volume=volume,
         )
@@ -539,6 +546,7 @@ def test_restore_optional_extensions_only_fills_missing_files(tmp_path: Path) ->
     store.restore(
         backup["id"],
         confirmed=True,
+        target_token=store.restore_preview(backup["id"], clean)["target_token"],
         restore_extensions=True,
         volume=clean,
     )
@@ -626,7 +634,7 @@ def test_large_backup_payloads_are_streamed_on_create_validate_and_restore(monke
         path.unlink()
     preview = store.restore_preview(backup['id'], volume)
     assert preview['required_bytes'] > 4 * 1024 * 1024
-    result = store.restore(backup['id'], confirmed=True, restore_extensions=False, volume=volume)
+    result = store.restore(backup['id'], confirmed=True, target_token=preview["target_token"], restore_extensions=False, volume=volume)
     assert not result['failed']
     assert reads
     for path, checksum in expected.items():
@@ -687,3 +695,138 @@ def test_dictionary_failure_discards_incomplete_archive(monkeypatch, tmp_path: P
     with pytest.raises(BackupError, match='Dictionary changed'):
         store.create_from_kobo(volume)
     assert not list(store.backups_dir.glob('*.zip'))
+
+
+def test_recovery_matches_independently_sampled_koreader_checksum(tmp_path: Path) -> None:
+    volume = tmp_path / "Kobo"
+    create_koreader_fixture(volume)
+    book, metadata = write_book_and_sidecar(volume)
+    content = bytes(range(251)) * 100
+    book.write_bytes(content)
+    checksum = hashlib.md5(b"".join(content[i:i + 1024] for i in (0, 1024, 4096, 16384))).hexdigest()
+    metadata.write_text(
+        f'return {{ ["doc_path"] = "/mnt/onboard/Books/Author/Book.epub", '
+        f'["partial_md5_checksum"] = "{checksum}", ["percent_finished"] = 0.4 }}'
+    )
+    store = RecoveryBackupStore(tmp_path / "data")
+    identifier = store.create_from_kobo(volume)["backup"]["id"]
+    metadata.unlink()
+    preview = store.restore_preview(identifier, volume)
+    assert len(preview["exact_matches"]) == 1
+    store.restore(identifier, confirmed=True, target_token=preview["target_token"],
+                  restore_extensions=False, volume=volume)
+    assert "0.4" in metadata.read_text()
+
+
+def test_restore_checkpoints_interrupted_wal_and_preserves_safety_copy(tmp_path: Path) -> None:
+    store, volume, backup = backup_fixture(tmp_path)
+    db = volume / ".adds/koreader/settings/statistics.sqlite3"
+    wal = db.with_name(db.name + "-wal")
+    wal.unlink(missing_ok=True)
+    connection = sqlite3.connect(db)
+    try:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        connection.execute("UPDATE values_table SET value = 'after backup'")
+        connection.commit()
+        # Capture the on-disk state before normal shutdown checkpoints the WAL.
+        original, frames = db.read_bytes(), wal.read_bytes()
+    finally:
+        connection.close()
+    db.write_bytes(original)
+    wal.write_bytes(frames)
+    preview = store.restore_preview(backup["id"], volume)
+    result = store.restore(backup["id"], confirmed=True, target_token=preview["target_token"],
+                           restore_extensions=False, volume=volume)
+    assert not wal.exists()
+    assert not db.with_name(db.name + "-shm").exists()
+    with sqlite3.connect(db) as restored:
+        assert restored.execute("SELECT value FROM values_table").fetchone() == ("statistics",)
+    safety = store.resolve(result["safety_backup_id"])
+    with zipfile.ZipFile(safety["archive_path"]) as archive:
+        copy = tmp_path / "saved.sqlite3"
+        copy.write_bytes(archive.read("payload/koreader/settings/statistics.sqlite3"))
+    with sqlite3.connect(copy) as saved:
+        assert saved.execute("SELECT value FROM values_table").fetchone() == ("after backup",)
+
+
+def test_restore_rechecks_target_after_safety_backup(tmp_path: Path, monkeypatch) -> None:
+    store, volume, backup = backup_fixture(tmp_path)
+    preview = store.restore_preview(backup["id"], volume)
+    create = store._create
+    settings = volume / ".adds/koreader/settings.reader.lua"
+
+    def change_target(*args, **kwargs):
+        result = create(*args, **kwargs)
+        settings.write_text('return { device_id = "different" }')
+        return result
+
+    monkeypatch.setattr(store, "_create", change_target)
+    with pytest.raises(BackupError, match="target changed"):
+        store.restore(backup["id"], confirmed=True, target_token=preview["target_token"],
+                      restore_extensions=False, volume=volume)
+    assert "different" in settings.read_text()
+
+
+def test_restore_complete_missing_plugin_without_modifying_existing_one(tmp_path: Path) -> None:
+    store, volume, _ = backup_fixture(tmp_path)
+    plugins = volume / ".adds/koreader/plugins"
+    plugin = plugins / "extra.koplugin"
+    (plugin / "lib").mkdir(parents=True)
+    for name in ("_meta.lua", "main.lua", "lib/helper.lua"):
+        (plugin / name).write_text("return {}")
+    (plugins / "kobo.koplugin/helper.lua").write_text("return {}")
+    backup = store.create_from_kobo(volume)["backup"]
+    target = tmp_path / "target"
+    create_koreader_fixture(target)
+    installed = target / ".adds/koreader/plugins"
+    (installed / "kobo.koplugin/main.lua").write_text("original")
+    preview = store.restore_preview(backup["id"], target)
+    result = store.restore(backup["id"], confirmed=True, target_token=preview["target_token"],
+                           restore_extensions=True, volume=target)
+    assert result["restored"]["extensions"] == 3
+    assert result["skipped"]["extensions"] == 3  # Two plugin files and the existing patch.
+    for name in ("_meta.lua", "main.lua", "lib/helper.lua"):
+        assert (installed / "extra.koplugin" / name).is_file()
+    assert (installed / "kobo.koplugin/main.lua").read_text() == "original"
+    assert not (installed / "kobo.koplugin/helper.lua").exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_backup_keeps_new_archive_if_duplicate_is_unusable(tmp_path: Path, damage: str) -> None:
+    store, volume, first = backup_fixture(tmp_path)
+    path = Path(first["archive_path"])
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"not a zip")
+    new = store.create_from_kobo(volume)
+    assert new["created"]
+    assert new["backup"]["id"] != first["id"]
+    assert store.restore_preview(new["backup"]["id"], volume)["exact_matches"]
+    assert store.create_from_kobo(volume) == {"created": False, "backup": new["backup"]}
+
+
+def test_legacy_calculated_checksum_only_applies_to_metadata_without_a_checksum(tmp_path: Path) -> None:
+    store, volume, _ = backup_fixture(tmp_path)
+    book = volume / "Books/Author/Book.epub"
+    content = bytes(range(251)) * 100
+    book.write_bytes(content)
+    metadata = volume / "Books/Author/Book.sdr/metadata.epub.lua"
+    metadata.write_text('return { ["doc_path"] = "/mnt/onboard/Books/Author/Book.epub" }')
+    old_hash = hashlib.md5(b"".join(content[i:i + 1024] for i in (256, 1024, 4096, 16384))).hexdigest()
+    backup = store.create_from_kobo(volume)["backup"]
+    path = Path(backup["archive_path"])
+    with zipfile.ZipFile(path) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(files.pop("manifest.json"))
+    sidecar, = manifest["sidecars"]
+    sidecar.pop("checksum_algorithm")
+    sidecar["partial_md5_checksum"] = old_hash
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, payload in files.items():
+            archive.writestr(name, payload)
+        archive.writestr("manifest.json", json.dumps(manifest))
+    preview = store.restore_preview(backup["id"], volume)
+    match, = preview["exact_matches"]
+    assert match["partial_md5_checksum"] == partial_md5(book) != old_hash
+    assert store.create_from_kobo(volume)["created"]
