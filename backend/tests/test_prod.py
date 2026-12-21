@@ -1,3 +1,4 @@
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -69,19 +70,45 @@ def test_production_serves_prebuilt_assets_without_node(monkeypatch, tmp_path):
     monkeypatch.setattr(prod, "app", FastAPI())
     monkeypatch.setattr(prod, "configure_logging", lambda: None)
     monkeypatch.setenv("PATH", "")
-    calls = []
-    monkeypatch.setattr(prod.uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+    monkeypatch.delenv("KOSTATS_PROD_PORT", raising=False)
 
-    assert prod.main() == 0
-    assert calls[0][1]["host"] == "127.0.0.1"
-    assert TestClient(calls[0][0]).get("/").text == "prebuilt"
+    bind = socket.socket.bind
+
+    def bind_ephemeral(listener, address):
+        assert address == ("127.0.0.1", 18745)
+        bind(listener, ("127.0.0.1", 0))
+
+    def run(server, sockets):
+        assert server.config.port == 18745
+        assert sockets[0].getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+        server.started = True
+
+    monkeypatch.setattr(prod.uvicorn.Server, "run", run)
+    with monkeypatch.context() as patch:
+        patch.setattr(socket.socket, "bind", bind_ephemeral)
+        assert prod.main() == 0
+    assert TestClient(prod.app).get("/").text == "prebuilt"
     assert not (tmp_path / "node_modules").exists()
+
+
+def test_busy_port_stops_before_startup(monkeypatch, tmp_path, caplog):
+    (tmp_path / "index.html").touch()
+    monkeypatch.setattr(prod, "DIST", tmp_path)
+    monkeypatch.setattr(prod, "app", FastAPI())
+    monkeypatch.setattr(prod, "configure_logging", lambda: None)
+    monkeypatch.setattr(prod.uvicorn.Server, "run", lambda *a, **kw: pytest.fail("server started"))
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        monkeypatch.setenv("KOSTATS_PROD_PORT", str(busy.getsockname()[1]))
+        assert prod.main() == 1
+        assert "Windows port exclusion" in caplog.text
 
 
 def test_production_missing_assets_does_not_start_server(monkeypatch, tmp_path, caplog):
     monkeypatch.setattr(prod, "DIST", tmp_path)
     monkeypatch.setattr(prod, "configure_logging", lambda: None)
-    monkeypatch.setattr(prod.uvicorn, "run", lambda *a, **kw: pytest.fail("server started"))
+    monkeypatch.setattr(prod.uvicorn.Server, "run", lambda *a, **kw: pytest.fail("server started"))
 
     assert prod.main() == 1
     assert "uv run build-frontend" in caplog.text

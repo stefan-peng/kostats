@@ -61,7 +61,14 @@ uv run prod
 ```
 
 `build-frontend` builds the UI; `prod` only serves the prebuilt UI and API from a single
-non-reloading server at `http://127.0.0.1:8000`. Rebuild after frontend changes.
+non-reloading server at `http://127.0.0.1:18745`. Rebuild after frontend changes.
+
+Production uses a stable port so the proxy always targets the same listener.
+If Windows reserves it or another process owns it, set `KOSTATS_PROD_PORT`
+to an available TCP port and update the Tailscale target below to match.
+Check `netsh interface ipv4 show excludedportrange protocol=tcp` and
+`netsh interface ipv4 show dynamicport tcp` before choosing a port.
+The development API defaults to 18746.
 
 For a serving-only deployment, copy `frontend/dist/` from the build machine and run
 `uv sync --no-dev` followed by `uv run --no-dev prod`. Node, npm, and `node_modules` are
@@ -82,7 +89,7 @@ origin in the environment that launches `uv run prod`, for example
 the Tailscale Service to proxy HTTPS to the loopback listener:
 
 ```bash
-tailscale serve --service=svc:kostats --https=443 http://127.0.0.1:8000
+tailscale serve --service=svc:kostats --https=443 http://127.0.0.1:18745
 ```
 
 Browser writes through the service use the configured HTTPS origin. Control

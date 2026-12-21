@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 from pathlib import Path
 
 import uvicorn
@@ -29,9 +30,31 @@ def main() -> int:
     except FileNotFoundError as exc:
         logger.error("%s", exc)
         return 1
-    logger.info("Serving kostats at http://127.0.0.1:8000")
-    uvicorn.run(app, host="127.0.0.1", port=8000, reload=False, log_config=uvicorn_log_config())
-    return 0
+    try:
+        port = int(os.environ.get("KOSTATS_PROD_PORT", "18745"))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        logger.error("KOSTATS_PROD_PORT must be an integer from 1 to 65535")
+        return 1
+
+    host = "127.0.0.1"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        try:
+            listener.bind((host, port))
+            listener.listen(2048)
+        except OSError as exc:
+            logger.error(
+                "Cannot listen on %s:%s (%s). Check for another server or a Windows port exclusion. "
+                "If changing KOSTATS_PROD_PORT, update the Tailscale proxy too.",
+                host, port, exc,
+            )
+            return 1
+        config = uvicorn.Config(app, host=host, port=port, log_config=uvicorn_log_config())
+        server = uvicorn.Server(config)
+        logger.info("Listening at http://%s:%s", host, port)
+        server.run(sockets=[listener])
+        return 0 if server.started else 1
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from .logging import uvicorn_log_config
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the kostats API server.")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=int, default=18746)
     parser.add_argument("--reload", action="store_true")
     args = parser.parse_args()
 

@@ -102,7 +102,7 @@ def main() -> int:
         default=None,
         help="Start both dev servers, keep them alive for the given number of seconds, then stop cleanly.",
     )
-    parser.add_argument("--backend-port", type=int, default=8000)
+    parser.add_argument("--backend-port", type=int, default=18746)
     parser.add_argument("--frontend-port", type=int, default=5173)
     args = parser.parse_args()
 
