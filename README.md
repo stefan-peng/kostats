@@ -53,6 +53,25 @@ Python logging level such as `DEBUG` or `WARNING` to adjust verbosity.
 
 ## Production
 
+### Linux login service (systemd)
+
+Run `bash scripts/deploy.sh` from the repo root as your normal user for both
+initial setup and updates. It syncs locked dependencies, builds the UI, then
+installs or updates `kostats.service` and restarts it. The service runs from
+this checkout, so keep the drive mounted. It starts at login without rebuilding
+and retries after failures. Open `http://127.0.0.1:18745`.
+
+```bash
+systemctl --user status kostats
+journalctl --user -u kostats -f
+systemctl --user disable --now kostats  # stop and disable login startup
+```
+
+Use `systemctl --user edit kostats` for persistent environment overrides;
+the deploy script replaces the base unit. Don't run `uv run prod` alongside it.
+
+### Manual startup
+
 ```bash
 uv sync
 npm ci --include=dev --prefix frontend
@@ -85,8 +104,16 @@ including requests without a Content-Length header.
 
 For Tailscale Services, set `KOSTATS_SERVE_ORIGIN` to the service's exact HTTPS
 origin in the environment that launches `uv run prod`, for example
-`https://kostats.example.ts.net`. Restart KoStats after setting it. Configure
-the Tailscale Service to proxy HTTPS to the loopback listener:
+`https://kostats.example.ts.net`. For the login service, run
+`systemctl --user edit kostats` and add this override with your actual hostname:
+
+```ini
+[Service]
+Environment=KOSTATS_SERVE_ORIGIN=https://kostats.example.ts.net
+```
+
+Restart KoStats (`systemctl --user restart kostats` for the login service).
+Configure the Tailscale Service once to proxy HTTPS to the loopback listener:
 
 ```bash
 tailscale serve --service=svc:kostats --https=443 http://127.0.0.1:18745
