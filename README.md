@@ -53,6 +53,30 @@ Python logging level such as `DEBUG` or `WARNING` to adjust verbosity.
 
 ## Production
 
+### Windows login task
+
+From PowerShell in the checkout, run `.\scripts\deploy.ps1` for setup and
+updates. It requires uv, Node.js and npm. It builds the frontend, syncs
+`.venv-windows` separately from Linux's `.venv`, and starts the KoStats
+scheduled task. Keep the checkout accessible at sign-in. The task runs
+without a console at each login and retries failures up to five times.
+Open http://127.0.0.1:18745/.
+
+For Tailscale, pass `-ServeOrigin https://kostats.example.ts.net` with your
+actual service hostname. Use `-Port 18745` to select the listener port.
+Updates retain both settings. Pass `-ServeOrigin ''` to clear the origin.
+Use `-SkipBuild` only when frontend/dist is already current.
+
+```powershell
+Get-ScheduledTask KoStats
+Stop-ScheduledTask KoStats
+Unregister-ScheduledTask KoStats  # remove login startup
+```
+
+To test redeployment, run `.\scripts\deploy.ps1 -SkipBuild` twice in
+succession with the dashboard open. Both runs should report readiness,
+retain the same task arguments and leave one listener on the configured port.
+
 ### Linux login service (systemd)
 
 Run `bash scripts/deploy.sh` from the repo root as your normal user for both
